@@ -1,0 +1,19 @@
+{
+  "_lisez_moi": "Exemple de format. Les vraies stratégies vivent dans le dossier de données (BOT_DONNEES).",
+  "Exemple poids fixes": {
+    "cibles": {"DCAM.PA": 0.7, "4GLD.DE": 0.3},
+    "plafonds": {"4GLD.DE": 0.4},
+    "rythme": "hebdo",
+    "part_par_achat": 0.25,
+    "ecart_max": 0.1
+  },
+  "Exemple momentum": {
+    "univers": ["DCAM.PA", "PSP5.PA", "4GLD.DE"],
+    "garder": 2,
+    "rythme": "immediat",
+    "stops": {"perte_pct": 0.15}
+  },
+  "Exemple stops seuls": {
+    "stops": {"perte_pct": 0.2, "gain_pct": 0.3, "part_gain": 0.5}
+  }
+}

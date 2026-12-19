@@ -1,0 +1,59 @@
+# Passage du bot toutes les 5 minutes, sur les données du repo privé (lecture et écriture).
+# Le journal d'un repo public est visible de tous : le bot écrit son journal dans le repo privé
+# (journal/), et seul un résumé chiffré (scripts/resume_ci.py) est affiché ici.
+name: bot
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bot
+  cancel-in-progress: false
+jobs:
+  passage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Europe/Paris
+      BOT_DONNEES: ${{ github.workspace }}/donnees
+      BOT_REVEIL_SYNCHRONE: "1"
+      # le jeton Claude n'est donné qu'à l'étape Passage : ni les installations ni les autres étapes ne le voient
+      A_JETON_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.REPO_DONNEES }}
+          ssh-key: ${{ secrets.DONNEES_SSH_KEY }}
+          path: donnees
+      - name: Identité git du bot
+        run: |
+          git -C donnees config user.name "bot-fnce-test"
+          git -C donnees config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install --quiet -r requirements.txt
+      - name: Claude Code (réveils d'agent)
+        if: env.A_JETON_CLAUDE == 'true'
+        run: npm install -g --silent @anthropic-ai/claude-code@2.1.352
+      - name: Passage
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          set +e
+          # sans jeton Claude, pas de réveil (sinon chaque réveil échouerait et userait le quota)
+          [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && export BOT_SANS_REVEIL=1
+          python bot.py > "$RUNNER_TEMP/journal.log" 2>&1
+          code=$?
+          if grep -q -E '^\[|Traceback|Error' "$RUNNER_TEMP/journal.log"; then
+            mkdir -p donnees/journal
+            { echo "== $(date -Iseconds)"; cat "$RUNNER_TEMP/journal.log"; } >> "donnees/journal/$(date +%F).log"
+            git -C donnees add journal
+            git -C donnees commit -q -m "journal du bot"
+            git -C donnees pull -q --rebase && git -C donnees push -q || echo "journal non poussé"
+          fi
+          python scripts/resume_ci.py $code "$RUNNER_TEMP/journal.log"

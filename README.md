@@ -1,0 +1,92 @@
+# Bot de portefeuilles fictifs
+
+> **Argent fictif uniquement.** Ce projet est un terrain d'entraînement : aucun ordre réel n'est
+> jamais passé, et rien ici n'est un conseil d'investissement.
+
+Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun suivant une doctrine
+(passif, value, momentum, prudent…), pour comparer ce qui marche contre un indice de référence.
+
+- **Ce repo (public)** : le moteur.
+- **Un repo privé de données** : les comptes, les ordres, les stratégies, les fiches des agents et le labo.
+  Le bot le lit dans le dossier donné par `BOT_DONNEES`.
+
+## Un passage
+
+1. Comptes de chaque profil, recalculés depuis `data/versements.csv` et `data/executions.csv`.
+2. Cours Yahoo Finance (`yfinance`, sans clé API), convertis en euros.
+3. **Bots de profil** (`strategies.json`), une fois par jour ouvré après 9h30 :
+   - `cibles` : poids fixes, achats `immediat` ou `hebdo`, `plafonds`, rééquilibrage au-delà de `ecart_max` ;
+   - `univers` + `garder` : chaque mois, les N meilleurs sur 6 et 12 mois à poids égal ;
+   - `stops` (à chaque passage) : vente à −`perte_pct`, vente de `part_gain` à +`gain_pct`.
+4. Exécution des ordres de `data/ordres.csv` (frais de 0,5 %). Un achat sans liquidité ou une vente
+   sans position est refusé.
+5. Alertes sur les mouvements de plus de 5 % dans la journée.
+6. **Réveil sur exception** : quand un ordre ou une alerte concerne un profil piloté par un agent,
+   `claude -p` est appelé pour ce seul profil. Il reçoit sa fiche, sa situation et son carnet
+   (`data/carnets/`, ses notes des réveils précédents), et répond en JSON. Chaque ordre proposé est vérifié
+   avant d'être ajouté (liquidité, position, titres de sa doctrine, pas de rachat d'un titre vendu depuis
+   moins de 7 jours). Quotas : 2 par profil et par jour, 12 au total.
+   **Modes** (`reveils_mode`, ou `python bot.py --mode complet|econome|arret`) :
+   - `complet` : l'agent enquête en lecture seule : recherche web, pages d'une liste de sites financiers,
+     et `outils_mcp.py` (`societe` : chiffres d'un titre ; `filtre` : titres du projet selon des critères).
+     Ni terminal, ni écriture de fichier.
+   - `econome` : sans outils, petit modèle (`reveils_modele_econome`) ; `arret` : aucun réveil.
+   - Garde-fou : au-delà de `reveils_budget_jour_usd` dépensés dans la journée, passage en `econome` ;
+     au double, `arret` jusqu'au lendemain. Chaque réveil est plafonné à `reveils_budget_reveil_usd`.
+   - `reveils_econome_semaine` ("08:00-19:00") : en semaine sur cette plage, `complet` devient `econome`.
+7. Le soir (22h30) : relevé des cours, note de chaque décision contre la Référence à 1, 7, 30, 90, 180 et 365 jours,
+   `data/bilan.md`, actualités Yahoo par ticker.
+8. `git push` des données vers le repo privé.
+
+**Bots jumeaux** : chaque profil piloté par un agent a un témoin, « <profil> (jumeau) », qui joue sans IA
+la stratégie de base de son écurie (`ecuries.json`) avec les mêmes versements, depuis `mesure_depuis`. Ce
+jour-là, à `heure_demarrage`, chaque agent est réveillé une fois pour investir sa liquidité.
+
+## Ce que ce repo ne contient pas
+
+Les outils de recherche (rejeux depuis 2008, tournoi de variantes, itérations du labo, métriques, rejeu à
+l'aveugle, rapport fiscal, document d'étude en PDF, site privé) vivent dans le repo privé de données, avec les
+résultats. Ce repo ne garde que ce qui fait tourner le bot.
+
+## Types d'ordres
+
+| type | opération | se déclenche quand |
+|---|---|---|
+| `ACHAT_LIMITE` | Achat | cours ≤ seuil |
+| `ACHAT_STOP` | Achat | cours ≥ seuil |
+| `VENTE_LIMITE` | Vente | cours ≥ seuil |
+| `STOP_LOSS` | Vente | cours ≤ seuil |
+| `ACHAT_MARCHE` / `VENTE_MARCHE` | Achat / Vente | au passage suivant |
+
+Colonnes de `data/ordres.csv` :
+`id, cree_le, profil, type, ticker, quantite, montant_eur, seuil_eur, expire_le, statut, raison, enveloppe`.
+
+**Deux poches par profil** : `enveloppe` = `CTO` (vide = CTO) ou `PEA`. `part_pea_pct` (config, par profil) dit quelle
+part des versements datés d'après `pea_depuis` va au PEA ; le PEA n'accepte que les titres éligibles (`erreur_pea`).
+Une vente gagnante en CTO retire l'impôt (flat tax, cumul de l'année, pertes reportées 10 ans) de la liquidité ;
+`comptes.csv` donne `pea_eur`, `liquidite_pea_eur` et `impots_eur`. Les bots et jumeaux mettent leur PEA dans l'ETF de la Référence.
+
+Le format des stratégies et des fiches d'agent est illustré dans `exemple/`.
+
+## Lancer
+
+```bash
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+BOT_DONNEES=~/mes-donnees .venv/bin/python bot.py --sans-git   # un passage, sans git
+.venv/bin/python -m unittest discover -s tests                 # tests (sans données privées)
+```
+
+- **Sur un Mac** : `BOT_DONNEES=~/mes-donnees ./scripts/installer_mac.sh` (launchd, chaque minute).
+- **Sur GitHub Actions** (`.github/workflows/bot.yml`, toutes les 5 minutes) :
+  - variable de dépôt `REPO_DONNEES` = `propriétaire/repo-prive` ;
+  - secret `DONNEES_SSH_KEY` = clé de déploiement du repo privé.
+
+  - secret `DONNEES_SSH_KEY` en **écriture**, et secret `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`)
+    pour les réveils ; sans ce jeton, le bot tourne sans réveiller d'agent.
+
+  Le journal d'Actions d'un repo public est visible de tous : le bot écrit son journal dans
+  `journal/` du repo privé, et seul un résumé chiffré est affiché. Le workflow `entretien` fait un
+  commit vide par mois, car GitHub suspend les tâches planifiées après 60 jours sans activité.
+
+Aucune clé API dans le code. Les réveils utilisent la connexion Claude Code de la machine ou un
+jeton rangé en secret (`CLAUDE_CODE_OAUTH_TOKEN`).

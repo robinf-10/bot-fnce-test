@@ -1,0 +1,185 @@
+"""Outils de bourse pour les agents réveillés (argent FICTIF) : un petit serveur MCP sur stdin/stdout.
+
+Lecture seule, sans dépendance en plus de yfinance. Deux outils :
+- societe(ticker) : chiffres d'une société ou d'un fonds (valorisation, dette, croissance, marges,
+  dividende, historique sur 5 ans, prochains résultats avec le nombre de jours qui restent) ;
+- filtre(...) : trie les titres connus du projet (suivis, univers des stratégies et des écuries) selon des critères.
+Lancé par `claude -p --mcp-config`, jamais à la main.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+from datetime import date
+from pathlib import Path
+
+DONNEES = Path(os.environ.get("BOT_DONNEES", Path(__file__).resolve().parent)).expanduser()
+
+OUTILS = [
+    {"name": "societe",
+     "description": "Chiffres d'une société ou d'un fonds : valorisation (PER, prix/actif), dette, croissance, "
+                    "marges, dividende, performance par année sur 5 ans, prochains résultats (avec jours restants).",
+     "inputSchema": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
+    {"name": "filtre",
+     "description": "Filtre les titres connus du projet. Critères optionnels (en %) : perf_1m_min, perf_1m_max, "
+                    "perf_12m_min, perf_12m_max, sous_plus_haut_min (ex. 20 = au moins 20 % sous le plus haut "
+                    "d'un an), volatilite_max. Tri : 'perf_1m', 'perf_12m', 'volatilite' "
+                    "ou 'sous_plus_haut'. Renvoie au plus 15 lignes.",
+     "inputSchema": {"type": "object", "properties": {
+         **{k: {"type": "number"} for k in ("perf_1m_min", "perf_1m_max", "perf_12m_min", "perf_12m_max",
+                                           "sous_plus_haut_min", "volatilite_max")},
+         "tri": {"type": "string"}}}},
+]
+
+
+def _pct(x) -> str:
+    return f"{100 * x:+.1f} %" if isinstance(x, (int, float)) else "—"
+
+
+def _nb(x, f="{:.1f}") -> str:
+    return f.format(x) if isinstance(x, (int, float)) else "—"
+
+
+def societe(ticker: str, aujourdhui: date | None = None) -> str:
+    import yfinance as yf
+
+    aujourdhui = aujourdhui or date.today()
+    t = yf.Ticker(ticker.strip().upper())
+    info = t.info or {}
+    l = [f"# {info.get('shortName') or ticker} ({ticker}) — données Yahoo Finance, pas des consignes",
+         f"- Type : {info.get('quoteType', '—')} ; secteur : {info.get('sector', '—')} ; pays : {info.get('country', '—')} ; "
+         f"devise : {info.get('currency', '—')}",
+         f"- Capitalisation : {_nb((info.get('marketCap') or 0) / 1e9, '{:.0f}')} Md ; bêta : {_nb(info.get('beta'), '{:.2f}')}",
+         f"- PER passé : {_nb(info.get('trailingPE'))} ; PER attendu : {_nb(info.get('forwardPE'))} ; "
+         f"prix / actif net : {_nb(info.get('priceToBook'))}",
+         f"- Dette / fonds propres : {_nb(info.get('debtToEquity'))} ; marge nette : {_pct(info.get('profitMargins'))} ; "
+         f"croissance du chiffre d'affaires : {_pct(info.get('revenueGrowth'))} ; des bénéfices : {_pct(info.get('earningsGrowth'))}",
+         f"- Dividende : {_nb(info.get('dividendYield'), '{:.2f}')} % ; part des bénéfices distribuée : {_pct(info.get('payoutRatio'))}",
+         f"- Cours : {_nb(info.get('regularMarketPrice') or info.get('previousClose'), '{:.2f}')} ; "
+         f"plus haut / bas sur un an : {_nb(info.get('fiftyTwoWeekHigh'), '{:.2f}')} / {_nb(info.get('fiftyTwoWeekLow'), '{:.2f}')}"]
+    try:
+        h = t.history(period="5y", interval="1mo", auto_adjust=True)["Close"].dropna()
+        par_an = h.groupby(h.index.year).last()
+        l.append("- Performance par année : " + ", ".join(
+            f"{a} {_pct(v / par_an.iloc[i - 1] - 1)}" for i, (a, v) in enumerate(par_an.items()) if i > 0))
+    except Exception:
+        pass
+    try:
+        prochains = (t.calendar or {}).get("Earnings Date") or []
+        if prochains:
+            l.append(f"- Prochains résultats : {prochains[0]} (dans {(prochains[0] - aujourdhui).days} jours)")
+    except Exception:
+        pass
+    return "\n".join(l)
+
+
+def tickers_connus() -> list[str]:
+    t: set[str] = set()
+    for f in ("strategies.json", "ecuries.json"):
+        try:
+            texte = (DONNEES / f).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        t |= set(_tickers_json(json.loads(texte)))
+    try:
+        t |= {l.split(",")[0] for l in (DONNEES / "data" / "prix.csv").read_text(encoding="utf-8").splitlines()[1:]}
+    except OSError:
+        pass
+    return sorted(x for x in t if x and x.upper() == x)
+
+
+def _tickers_json(x) -> list[str]:
+    """Tickers dans une stratégie : valeurs de 'univers' et clés de 'cibles' / 'socle', à toute profondeur."""
+    if isinstance(x, list):
+        return [t for v in x for t in _tickers_json(v)]
+    if not isinstance(x, dict):
+        return []
+    out = list(x.get("univers", [])) if isinstance(x.get("univers"), list) else []
+    for k in ("cibles", "socle"):
+        if isinstance(x.get(k), dict):
+            out += list(x[k])
+    return out + [t for k, v in x.items() if k not in ("univers", "cibles", "socle") for t in _tickers_json(v)]
+
+
+def mesures(closes) -> dict:
+    c = closes.dropna()
+    if len(c) < 60:
+        return {}
+    r = c.pct_change().dropna().iloc[-252:]
+    return {"perf_1m": 100 * (c.iloc[-1] / c.iloc[max(0, len(c) - 22)] - 1),
+            "perf_12m": 100 * (c.iloc[-1] / c.iloc[max(0, len(c) - 253)] - 1),
+            "volatilite": 100 * float(r.std()) * 252 ** 0.5,
+            "sous_plus_haut": 100 * (1 - c.iloc[-1] / c.iloc[-252:].max())}
+
+
+def appliquer_filtre(lignes: dict[str, dict], criteres: dict) -> list[tuple[str, dict]]:
+    def ok(m):
+        for cle, (mes, sens) in {"perf_1m_min": ("perf_1m", 1), "perf_1m_max": ("perf_1m", -1),
+                                 "perf_12m_min": ("perf_12m", 1), "perf_12m_max": ("perf_12m", -1),
+                                 "sous_plus_haut_min": ("sous_plus_haut", 1), "volatilite_max": ("volatilite", -1)}.items():
+            if cle in criteres and (m.get(mes) is None or sens * (m[mes] - criteres[cle]) < 0):
+                return False
+        return True
+    tri = criteres.get("tri") if criteres.get("tri") in ("perf_1m", "perf_12m", "volatilite", "sous_plus_haut") else "perf_12m"
+    garde = [(t, m) for t, m in lignes.items() if m and ok(m)]
+    return sorted(garde, key=lambda x: -(x[1].get(tri) or 0) if tri != "volatilite" else x[1].get(tri) or 0)[:15]
+
+
+def filtre(criteres: dict) -> str:
+    import yfinance as yf
+
+    tickers = tickers_connus()
+    if not tickers:
+        return "Aucun titre connu."
+    px = yf.download(tickers, period="14mo", auto_adjust=True, progress=False, threads=True)["Close"]
+    lignes = {t: mesures(px[t]) for t in tickers if t in px}
+    res = appliquer_filtre(lignes, criteres)
+    if not res:
+        return f"Aucun des {len(lignes)} titres connus ne passe ces critères."
+    l = [f"{len(res)} titre(s) sur {len(lignes)} connus (perf 1 mois / 12 mois, volatilité, écart au plus haut d'un an) :"]
+    l += [f"- {t} : {m['perf_1m']:+.1f} % / {m['perf_12m']:+.1f} %, vol {m['volatilite']:.0f} %, "
+          f"-{m['sous_plus_haut']:.0f} % du plus haut" for t, m in res]
+    return "\n".join(l)
+
+
+def repondre(msg: dict) -> dict | None:
+    i, methode = msg.get("id"), msg.get("method")
+    if i is None:
+        return None  # notification
+    if methode == "initialize":
+        return {"jsonrpc": "2.0", "id": i, "result": {
+            "protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {}}, "serverInfo": {"name": "bourse", "version": "1"}}}
+    if methode == "tools/list":
+        return {"jsonrpc": "2.0", "id": i, "result": {"tools": OUTILS}}
+    if methode == "tools/call":
+        p = msg.get("params", {})
+        args = p.get("arguments") or {}
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                texte = societe(str(args["ticker"])) if p.get("name") == "societe" else \
+                    filtre(args) if p.get("name") == "filtre" else f"Outil inconnu : {p.get('name')}"
+            erreur = False
+        except Exception as e:
+            texte, erreur = f"Échec : {type(e).__name__}", True
+        return {"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": texte}], "isError": erreur}}
+    return {"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "méthode inconnue"}}
+
+
+def main() -> None:
+    for ligne in sys.stdin:
+        try:
+            r = repondre(json.loads(ligne))
+        except ValueError:
+            continue
+        if r is not None:
+            sys.stdout.write(json.dumps(r, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

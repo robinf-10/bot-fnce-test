@@ -1,0 +1,234 @@
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+from unittest import mock
+
+RACINE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RACINE))
+import bot  # noqa: E402
+import reveil  # noqa: E402
+
+MAINTENANT = datetime(2026, 12, 21, 15, 0)
+CFG = {"reveils_max_par_profil": 2, "reveils_max_par_jour": 3, "reveils_minutes_entre": 60}
+TYPES = set(bot.TYPES)
+
+
+def compte(liquidite=400.0, **pos):
+    return {"liquidite": liquidite, "positions": {t: {"quantite": q, "investi": 0} for t, q in pos.items()}}
+
+
+def ordre_rep(**kw):
+    o = {"type": "ACHAT_LIMITE", "ticker": "AAPL", "quantite": None, "montant_eur": 100,
+         "seuil_eur": 180, "expire_le": None, "raison": "repli"}
+    o.update(kw)
+    return o
+
+
+class TestChoisir(unittest.TestCase):
+    def test_routage(self):
+        comptes = {"2 Value": compte(AAPL=1), "1 Passif": compte(AAPL=1), "9 Tech & IA": compte()}
+        ordres = [{"profil": "9 Tech & IA", "ticker": "AAPL", "statut": "ouvert"}]
+        alertes = [{"ticker": "AAPL", "message": "AAPL en baisse de 6 %", "cours_eur": 170},
+                   {"ticker": "ETH-EUR", "message": "ETH en hausse", "cours_eur": 1}]
+        execs = [{"profil": "1 Passif", "ordre_id": "x", "operation": "Achat", "quantite": 1, "ticker": "DCAM.PA",
+                  "cours_eur": 6, "raison": "bot : cible"}]
+        evts, orphelines = reveil.choisir(execs, alertes, ordres, comptes, {"1 Passif"})
+        self.assertEqual(sorted(evts), ["2 Value", "9 Tech & IA"])  # Passif est piloté par le bot
+        self.assertEqual(orphelines, ["ETH en hausse"])
+
+
+class TestQuotas(unittest.TestCase):
+    def test_par_profil_delai_et_total(self):
+        journal = {}
+        file = {"2 Value": ["e"]}
+        self.assertEqual(reveil.prochain(file, journal, MAINTENANT, CFG), "2 Value")
+        journal["par_profil"]["2 Value"] = [MAINTENANT.isoformat()]
+        self.assertIsNone(reveil.prochain(file, journal, MAINTENANT, CFG))  # moins d'une heure
+        journal["par_profil"]["2 Value"] = ["2026-12-21T09:00:00", "2026-12-21T11:00:00"]
+        self.assertIsNone(reveil.prochain(file, journal, MAINTENANT, CFG))  # 2 par profil
+        journal["par_profil"] = {"a": ["2026-12-21T09:00:00"] * 3}
+        self.assertIsNone(reveil.prochain({"b": ["e"]}, journal, MAINTENANT, CFG))  # 3 au total
+
+    def test_nouveau_jour_remet_a_zero(self):
+        journal = {"jour": "2026-12-20", "par_profil": {"2 Value": ["x", "y"]}}
+        self.assertEqual(reveil.prochain({"2 Value": ["e"]}, journal, MAINTENANT, CFG), "2 Value")
+
+
+class TestValider(unittest.TestCase):
+    def run_v(self, ordres_rep, c=None, ouverts=()):
+        rep = {"decision": "ordres", "ordres": ordres_rep}
+        return reveil.valider(rep, "2 Value", c or compte(), list(ouverts), {"AAPL": 190.0}, ["AAPL"],
+                              TYPES, date(2026, 12, 21), MAINTENANT)
+
+    def test_ordre_correct(self):
+        ok, refus = self.run_v([ordre_rep()])
+        self.assertEqual(refus, [])
+        self.assertEqual(ok[0]["statut"], "ouvert")
+        self.assertEqual(ok[0]["expire_le"], "2027-01-04")
+        self.assertTrue(ok[0]["raison"].startswith("réveil : "))
+
+    def test_pea(self):
+        c = dict(compte(), pea={"liquidite": 100.0, "positions": {}})
+        ok, refus = self.run_v([ordre_rep(enveloppe="PEA", montant_eur=50)], c)
+        self.assertEqual(refus, ["ACHAT_LIMITE AAPL : AAPL n'est pas éligible au PEA"])
+        ok, refus = self.run_v([ordre_rep(enveloppe="CTO", montant_eur=50, type="VENTE_MARCHE", quantite=1,
+                                          seuil_eur=None)], dict(c, pea={"liquidite": 0, "positions": {
+                                              "AAPL": {"quantite": 2, "investi": 0}}}))
+        self.assertIn("au-delà de la position CTO", refus[0])
+
+    def test_refus(self):
+        cas = [ordre_rep(ticker="TSLA"), ordre_rep(montant_eur=500), ordre_rep(seuil_eur=None),
+               ordre_rep(type="STOP_LOSS", quantite=2, montant_eur=None), ordre_rep(expire_le="2027-06-01")]
+        for o in cas:
+            ok, refus = self.run_v([o], c=compte(AAPL=1))
+            self.assertEqual(ok, [], o)
+            self.assertEqual(len(refus), 1, o)
+
+    def test_liquidite_deja_reservee(self):
+        ouvert = {"profil": "2 Value", "statut": "ouvert", "type": "ACHAT_LIMITE", "ticker": "AAPL",
+                  "montant_eur": "350", "quantite": "", "seuil_eur": "180"}
+        ok, refus = self.run_v([ordre_rep()], ouverts=[ouvert])
+        self.assertEqual(ok, [])
+        self.assertIn("liquidité libre", refus[0])
+
+    def test_rien(self):
+        self.assertEqual(reveil.valider({"decision": "rien", "ordres": [ordre_rep()]}, "2 Value", compte(), [], {},
+                                        ["AAPL"], TYPES, date(2026, 12, 21), MAINTENANT), ([], []))
+
+
+class TestModesEtRachat(unittest.TestCase):
+    def test_mode_effectif(self):
+        cfg = {"reveils_mode": "complet", "reveils_budget_jour_usd": 3}
+        self.assertEqual([reveil.mode_effectif(cfg, d) for d in (0, 3, 6)], ["complet", "econome", "arret"])
+        self.assertEqual(reveil.mode_effectif(dict(cfg, reveils_mode="econome"), 0), "econome")
+        self.assertEqual(reveil.mode_effectif(dict(cfg, reveils_actifs=False), 0), "arret")
+        cfg["reveils_econome_semaine"] = "08:00-19:00"
+        lundi_midi, lundi_soir, samedi_midi = (datetime(2026, 12, 21, 12), datetime(2026, 12, 21, 20),
+                                               datetime(2026, 12, 19, 12))
+        self.assertEqual([reveil.mode_effectif(cfg, 0, m) for m in (lundi_midi, lundi_soir, samedi_midi)],
+                         ["econome", "complet", "complet"])
+
+    def test_pas_de_rachat_apres_une_vente(self):
+        ex = [{"profil": "2 Value", "operation": "Vente", "ticker": "AAPL", "date_heure": "2026-12-18T10:00"}]
+        vendus = reveil.ventes_recentes(ex, "2 Value", date(2026, 12, 21))
+        ok, refus = reveil.valider({"decision": "ordres", "ordres": [ordre_rep()]}, "2 Value", compte(), [],
+                                   {"AAPL": 190}, ["AAPL"], TYPES, date(2026, 12, 21), MAINTENANT, vendus)
+        self.assertEqual(ok, [])
+        self.assertIn("vendu il y a moins", refus[0])
+        self.assertEqual(reveil.ventes_recentes(ex, "2 Value", date(2027, 1, 5)), set())
+
+    def test_outils_sans_terminal(self):
+        o = reveil.options_outils(RACINE)
+        self.assertEqual(o[o.index("--tools") + 1], "WebSearch,WebFetch,Agent")
+        self.assertNotIn("Bash", " ".join(o))
+        lecteur = json.loads(o[o.index("--agents") + 1])["lecteur"]
+        self.assertEqual((lecteur["model"], sorted(lecteur["tools"])), ("haiku", ["WebFetch", "WebSearch"]))
+        self.assertIn("WebFetch(domain:sec.gov)", o)
+
+
+class TestReveilComplet(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "data").mkdir()
+        shutil.copytree(RACINE / "exemple" / "agents", self.tmp / "agents")
+        d = self.tmp / "data"
+        (d / "versements.csv").write_text("date,montant_eur\n2026-12-18,400\n")
+        (d / "prix.csv").write_text("ticker,cours_eur\nAAPL,190\n")
+        (d / "ordres.csv").write_text(",".join(bot.CHAMPS_ORDRES) + "\n")
+        noms = {k: getattr(bot, k) for k in ("ORDRES", "EXECUTIONS", "PRIX", "VERSEMENTS", "COMPTES", "NOTES",
+                                            "REVEILS", "ACTUS", "VERROU_ORDRES", "VERROU_REVEIL", "CARNETS")}
+        self.patch = mock.patch.multiple(bot, AGENTS=self.tmp / "agents",
+                                         **{k: d / v.name for k, v in noms.items()})
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        shutil.rmtree(self.tmp)
+
+    def test_bout_en_bout(self):
+        vu = {}
+
+        def faux_claude(prompt, types, modele, **kw):
+            vu["prompt"], vu["kw"] = prompt, kw
+            rep = {"decision": "ordres", "explication": "repli", "lecon": "patience", "carnet": "résultats le 27/01",
+                   "ordres": [ordre_rep(), ordre_rep(ticker="NVDA")]}
+            return {"structured_output": rep, "usage": {"input_tokens": 10, "cache_creation_input_tokens": 3000,
+                                                        "output_tokens": 200}, "total_cost_usd": 0.02}
+
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_econome_semaine="")
+        ligne = bot.faire_reveil("2 Value", ["Alerte : AAPL en baisse de 6 % aujourd'hui"], cfg, False, faux_claude)
+        self.assertIn("Exemple de doctrine", vu["prompt"])  # la fiche Value est dans le prompt
+        self.assertIn("liquidité libre CTO : 400.00 €", vu["prompt"])
+        self.assertEqual(ligne["ordres_acceptes"], 1)
+        self.assertIn("NVDA", ligne["ordres_refuses"])
+        ordres = bot.lire_csv(self.tmp / "data" / "ordres.csv")
+        self.assertEqual([o["ticker"] for o in ordres], ["AAPL"])
+        journal = bot.lire_csv(self.tmp / "data" / "reveils.csv")
+        self.assertEqual(journal[0]["tokens_entree"], "3010")
+        self.assertEqual(journal[0]["mode"], "complet")
+        self.assertEqual(vu["kw"]["outils"], bot.RACINE)  # mode complet : outils donnés
+        self.assertIn("résultats le 27/01", bot.carnet("2 Value").read_text())
+        bot.faire_reveil("2 Value", ["x"], cfg, False, faux_claude)
+        self.assertIn("Ton carnet", vu["prompt"])  # relu au réveil suivant
+
+    def test_budget_depasse_degrade_puis_arrete(self):
+        vu = {}
+
+        def faux(prompt, types, modele, **kw):
+            vu["modele"], vu["kw"] = modele, kw
+            return {"structured_output": {"decision": "rien", "explication": "", "lecon": "", "carnet": "",
+                                          "ordres": []}, "total_cost_usd": 2.0}
+
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_budget_jour_usd=3.0,
+                   reveils_econome_semaine="")
+        bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 0 $ dépensé : complet
+        bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 2 $ : encore complet
+        self.assertIn("outils", vu["kw"])
+        ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 4 $ ≥ 3 : économe, sans outils
+        self.assertEqual((ligne["mode"], vu["modele"], "outils" in vu["kw"]), ("econome", "haiku", False))
+        ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 6 $ ≥ 2 × 3 : arrêt, pas d'appel
+        self.assertEqual((ligne["mode"], ligne["decision"]), ("arret", "erreur"))
+
+    def test_erreur_de_claude_journalisee(self):
+        def en_panne(*a, **k):
+            raise RuntimeError("quota atteint")
+
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"])
+        ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, en_panne)
+        self.assertEqual(ligne["decision"], "erreur")
+        self.assertEqual(json.loads(json.dumps(ligne))["ordres_acceptes"], 0)
+
+
+
+class TestReveilSynchrone(unittest.TestCase):
+    def test_github_actions_met_en_attente_sans_processus(self):
+        journal, file = {}, {"2 Value": ["e"]}
+        cfg = dict(bot.CONFIG_DEFAUT)
+        with mock.patch.dict("os.environ", {"BOT_REVEIL_SYNCHRONE": "1"}), \
+                mock.patch.object(bot, "reveil_en_cours", return_value=False), \
+                mock.patch.object(bot.subprocess, "Popen") as popen:
+            bot.lancer_reveil(file, journal, MAINTENANT, cfg)
+        popen.assert_not_called()
+        self.assertEqual(bot.A_REVEILLER.pop(), ("2 Value", ["e"]))
+        self.assertEqual(file, {})
+        self.assertEqual(len(journal["par_profil"]["2 Value"]), 1)  # compté dans les quotas
+
+class TestPrevisions(unittest.TestCase):
+    def test_previsions_des_ordres_acceptes(self):
+        rep = {"ordres": [{"ticker": "qqq", "prevision_3m_pct": 4, "bas_pct": 12, "haut_pct": -6},
+                          {"ticker": "SOXX", "prevision_3m_pct": 5, "bas_pct": None, "haut_pct": 9},
+                          {"ticker": "VTV", "prevision_3m_pct": 1, "bas_pct": -2, "haut_pct": 3}]}
+        p = reveil.previsions(rep, [{"ticker": "QQQ"}, {"ticker": "SOXX"}])
+        self.assertEqual(p, {"QQQ": {"prevu_3m_pct": 4, "bas_pct": -6, "haut_pct": 12}})
+
+    def test_schema_demande_la_prevision(self):
+        o = reveil.schema(["ACHAT_MARCHE"])["properties"]["ordres"]["items"]
+        self.assertIn("prevision_3m_pct", o["required"])
+
+
+if __name__ == "__main__":
+    unittest.main()

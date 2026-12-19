@@ -1,0 +1,19 @@
+# GitHub suspend les tâches planifiées d'un repo public sans activité depuis 60 jours.
+# Or le bot commite dans le repo privé : un commit vide par mois garde ce repo actif.
+name: entretien
+on:
+  schedule:
+    - cron: "0 6 1 * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  garder-actif:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -q -m "entretien : garder les tâches planifiées actives"
+          git push -q
