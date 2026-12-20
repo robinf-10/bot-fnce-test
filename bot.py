@@ -529,6 +529,30 @@ def ordre_pea_du_bot(profil: str, compte: dict, jour: date, cfg: dict) -> list[d
 A_REVEILLER: list[tuple[str, list[str]]] = []
 
 
+DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Investis ta "
+             "liquidité selon ta doctrine (ou garde-la, si ta doctrine le justifie).")
+
+
+def file_du_jour(etat: dict, maintenant: datetime, cfg: dict, agents: list[str]) -> dict[str, list[str]]:
+    """La file des réveils : vidée chaque jour, sauf le réveil de départ, reporté jusqu'à ce que l'agent l'ait eu."""
+    jour = maintenant.date().isoformat()
+    if etat.get("file_jour") != jour:
+        reportes = {}
+        for profil, e in etat.get("file_reveils", {}).items():
+            if DEMARRAGE in e:
+                reportes[profil] = [DEMARRAGE]
+            if n := sum(x != DEMARRAGE for x in e):
+                print(f"[reveil] {profil} : {n} événement(s) d'hier abandonné(s), quota atteint")
+        etat["file_reveils"], etat["file_jour"] = reportes, jour
+    file, depart = etat["file_reveils"], cfg.get("mesure_depuis") or ""
+    if (depart and not etat.get("demarrage_fait")
+            and (jour > depart or jour == depart and maintenant.strftime("%H:%M") >= cfg["heure_demarrage"])):
+        for profil in sorted(agents):
+            file.setdefault(profil, []).append(DEMARRAGE)
+        etat["demarrage_fait"] = jour
+    return file
+
+
 def lancer_reveil(file: dict, journal: dict, maintenant: datetime, cfg: dict) -> None:
     """Lance en arrière-plan le réveil du prochain profil en file, si les quotas le permettent."""
     if not file or reveil_en_cours() or reveil.mode_effectif(cfg, depense_du_jour(maintenant.date()), maintenant) == "arret":
@@ -723,20 +747,9 @@ def passage(cfg: dict, sync: bool) -> None:
         evts, orphelines = reveil.choisir(executions, alertes, ordres, comptes, pilotes)
         if orphelines:  # journaux publics : le nombre, pas le message (il nomme le titre)
             print(f"[reveil] {len(orphelines)} alerte(s) sans profil concerné (à voir en séance)")
-        if etat.get("file_jour") != jour.isoformat():
-            for profil, e in etat.get("file_reveils", {}).items():
-                print(f"[reveil] {profil} : {len(e)} événement(s) d'hier abandonné(s), quota atteint")
-            etat["file_reveils"], etat["file_jour"] = {}, jour.isoformat()
-        file = etat["file_reveils"]
+        file = file_du_jour(etat, maintenant, cfg, [p.removesuffix(SUFFIXE_JUMEAU) for p in doubles])
         for profil, e in evts.items():
             file.setdefault(profil, []).extend(e)
-        if (jour.isoformat() == cfg.get("mesure_depuis") and maintenant.strftime("%H:%M") >= cfg["heure_demarrage"]
-                and etat.get("demarrage_fait") != jour.isoformat()):
-            for profil in sorted(p.removesuffix(SUFFIXE_JUMEAU) for p in doubles):
-                file.setdefault(profil, []).append(
-                    "Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Investis ta "
-                    "liquidité selon ta doctrine (ou garde-la, si ta doctrine le justifie).")
-            etat["demarrage_fait"] = jour.isoformat()
         lancer_reveil(file, etat.setdefault("journal_reveils", {}), maintenant, cfg)
 
     statuts_changes = [o.get("statut") for o in ordres] != statuts_avant

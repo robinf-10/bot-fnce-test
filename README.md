@@ -77,7 +77,7 @@ BOT_DONNEES=~/mes-donnees .venv/bin/python bot.py --sans-git   # un passage, san
 ```
 
 - **Sur un Mac** : `BOT_DONNEES=~/mes-donnees ./scripts/installer_mac.sh` (launchd, chaque minute).
-- **Sur GitHub Actions** (`.github/workflows/bot.yml`, toutes les 5 minutes) :
+- **Sur GitHub Actions** (`.github/workflows/bot.yml`, un passage toutes les 15 minutes) :
   - variable de dépôt `REPO_DONNEES` = `propriétaire/repo-prive` ;
   - secret `DONNEES_SSH_KEY` = clé de déploiement du repo privé.
 

@@ -1,4 +1,6 @@
-# Passage du bot toutes les 5 minutes, sur les données du repo privé (lecture et écriture).
+# Un passage du bot toutes les 15 minutes, sur les données du repo privé (lecture et écriture).
+# GitHub ne lance les tâches planifiées que toutes les 3 à 6 heures : chaque course enchaîne donc les passages
+# pendant 5 h 30, et la course planifiée suivante attend son tour (concurrency).
 # Le journal d'un repo public est visible de tous : le bot écrit son journal dans le repo privé
 # (journal/), et seul un résumé chiffré (scripts/resume_ci.py) est affiché ici.
 name: bot
@@ -14,7 +16,7 @@ concurrency:
 jobs:
   passage:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 355
     env:
       TZ: Europe/Paris
       BOT_DONNEES: ${{ github.workspace }}/donnees
@@ -47,13 +49,21 @@ jobs:
           set +e
           # sans jeton Claude, pas de réveil (sinon chaque réveil échouerait et userait le quota)
           [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && export BOT_SANS_REVEIL=1
-          python bot.py > "$RUNNER_TEMP/journal.log" 2>&1
-          code=$?
-          if grep -q -E '^\[|Traceback|Error' "$RUNNER_TEMP/journal.log"; then
-            mkdir -p donnees/journal
-            { echo "== $(date -Iseconds)"; cat "$RUNNER_TEMP/journal.log"; } >> "donnees/journal/$(date +%F).log"
-            git -C donnees add journal
-            git -C donnees commit -q -m "journal du bot"
-            git -C donnees pull -q --rebase && git -C donnees push -q || echo "journal non poussé"
-          fi
-          python scripts/resume_ci.py $code "$RUNNER_TEMP/journal.log"
+          fin=$(( $(date +%s) + 330 * 60 )); echecs=0
+          while :; do
+            debut=$(date +%s)
+            timeout 20m python bot.py > "$RUNNER_TEMP/journal.log" 2>&1
+            code=$?
+            if grep -q -E '^\[|Traceback|Error' "$RUNNER_TEMP/journal.log"; then
+              mkdir -p donnees/journal
+              { echo "== $(date -Iseconds)"; cat "$RUNNER_TEMP/journal.log"; } >> "donnees/journal/$(date +%F).log"
+              git -C donnees add journal
+              git -C donnees commit -q -m "journal du bot"
+              git -C donnees pull -q --rebase --autostash && git -C donnees push -q || echo "journal non poussé"
+            fi
+            python scripts/resume_ci.py $code "$RUNNER_TEMP/journal.log" || echecs=$((echecs + 1))
+            suivant=$(( debut + 15 * 60 )); maintenant=$(date +%s)
+            [ "$suivant" -ge "$fin" ] && break
+            [ "$suivant" -gt "$maintenant" ] && sleep $(( suivant - maintenant ))
+          done
+          exit $(( echecs > 0 ))  # un passage raté n'arrête pas les suivants, mais la course finit en rouge
