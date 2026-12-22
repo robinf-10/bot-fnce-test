@@ -16,6 +16,7 @@ cherche à les démolir. S'il reste un refus ou une objection, l'agent répond u
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -34,6 +35,7 @@ JOURS_SANS_RACHAT = 7  # calendaires (5 jours ouvrés) : pas de vente le matin e
 MODES = ("complet", "econome", "arret")
 DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Investis ta "
              "liquidité selon ta doctrine (ou garde-la, si ta doctrine le justifie).")
+VERSEMENT = "Versement"
 # Lecture de pages limitée à ces sites : une page piégée ne peut pas faire sortir les données ailleurs
 SITES = ("finance.yahoo.com", "sec.gov", "ecb.europa.eu", "federalreserve.gov", "marketwatch.com", "cnbc.com",
          "reuters.com", "lesechos.fr", "boursorama.com", "zonebourse.com", "investing.com", "wikipedia.org",
@@ -164,6 +166,11 @@ def choisir(executions: list[dict], alertes: list[dict], ordres: list[dict], com
     return evts, orphelines
 
 
+def a_reporter(evenement: str) -> bool:
+    """Le réveil de départ et celui du versement ne se perdent pas : l'algo, lui, investit toujours son argent."""
+    return evenement == DEMARRAGE or evenement.startswith(VERSEMENT)
+
+
 def prochain(file: dict[str, list[str]], journal: dict, maintenant: datetime, cfg: dict) -> str | None:
     """Le profil à réveiller maintenant, en respectant les quotas ; None sinon.
 
@@ -175,8 +182,8 @@ def prochain(file: dict[str, list[str]], journal: dict, maintenant: datetime, cf
     faits = journal["par_profil"]
     if sum(len(v) for v in faits.values()) >= cfg["reveils_max_par_jour"]:
         return None
-    # le mixte d'abord (ses ordres attendent), puis le réveil de départ : il passe avant un deuxième réveil d'un autre
-    for profil in sorted(file, key=lambda p: (not p.endswith(" (mixte)"), not any(DEMARRAGE in e for e in file[p]), p)):
+    # le mixte d'abord (ses ordres attendent), puis le réveil de départ ou de versement : il passe avant un deuxième réveil d'un autre
+    for profil in sorted(file, key=lambda p: (not p.endswith(" (mixte)"), not any(a_reporter(e) for e in file[p]), p)):
         passes = faits.get(profil, [])
         if len(passes) >= cfg["reveils_max_par_profil"]:
             continue
@@ -238,8 +245,9 @@ def _n(x) -> float | None:
 
 def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: dict, ordres: list[dict],
                       cours: dict[str, float], notes: list[dict], textes: dict[str, str],
-                      maintenant: datetime, univers: list[str] = ()) -> tuple[str, list[str]]:
+                      maintenant: datetime, univers: list[str] = (), large: list[str] = ()) -> tuple[str, list[str]]:
     """(prompt, tickers autorisés). `textes` : fiche, regles, et actus/<ticker>.
+    `large` : autres titres achetables, trop nombreux pour être montrés (l'agent les trie avec l'outil `filtre`).
     `univers` : les titres de la doctrine (écurie du profil), achetables même sans cours dans le message."""
     tickers = sorted(set(tickers_du_profil(profil, compte, ordres, evenements, set(cours) | set(univers)))
                      | set(univers))
@@ -283,6 +291,11 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "la Référence (ETF monde en PEA, qui ne paie aucun impôt en route). Ne rien faire est une décision valable.",
           f"Tickers autorisés : {', '.join(tickers) or 'aucun'}. Au plus {MAX_ORDRES} ordres. Éligibles au PEA : "
           f"{', '.join(t for t in tickers if fiscalite.eligible_pea(t)) or 'aucun'}.",
+          *([f"Tu peux aussi acheter n'importe laquelle des {len(large)} actions de ta liste : S&P 500 et CAC 40, celles de ta "
+             "doctrine s'il s'agit d'un secteur. Ton algo jumeau a exactement la même liste. Trie-la avec `filtre`, puis ouvre le "
+             "dossier de quelques titres seulement. Au PEA : celles cotées en Europe (ticker avec un point)."
+             + (f" La taxe française de {fiscalite.TAXE_ACHAT_PCT:g} % vise presque toutes celles de Paris (.PA)."
+                if jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS else "")] if large else []),
           "enveloppe : CTO ou PEA. Chaque poche a sa liquidité, et l'argent ne passe pas de l'une à l'autre. "
           "Au PEA, seulement les titres éligibles ; y vendre ne coûte aucun impôt : places-y de préférence ce que "
           "tu risques de vendre avec un gain. Une vente vise la poche où tu détiens le titre.",
@@ -310,14 +323,14 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "sérieux et pourquoi tu l'écartes. changerait_avis : le fait précis qui te ferait changer d'avis.",
           "La fréquence passée d'un titre est ton point de départ pour prevision_3m_pct : t'en écarter demande un fait."]
     if textes.get("outils"):
-        l += ["", "Tu as des outils : `societe` (dossier complet d'un titre), `filtre` (titres connus du projet selon des "
+        l += ["", "Tu as des outils : `societe` (dossier complet d'un titre), `filtre` (les titres que tu peux acheter, triés selon des "
                   "critères), `actualites` (un mot ou une société dans les titres du soir de 600 sociétés), recherche web, lecture de pages de sites financiers. **Un achat est refusé si tu n'as pas ouvert "
                   "le dossier du titre avec `societe`.** Pour ne rien faire ou vendre, utilise-les seulement si ça change ta "
                   "décision. Les dates de résultats sont déjà comptées en jours : ne recalcule pas."]
     else:
         l += ["", "Tu n'as pas d'outils cette fois, donc pas d'enquête possible : tout achat sera refusé. Tu peux garder, "
                   "vendre ou protéger tes positions."]
-    return "\n".join(l), tickers
+    return "\n".join(l), sorted(set(tickers) | set(large))
 
 
 # ---------- vérifier la réponse ----------
@@ -510,7 +523,7 @@ AGENTS = {"lecteur": {
 def options_outils(racine: Path, enquete: str = "") -> list[str]:
     """Outils en lecture seule : recherche web, pages des SITES, et le serveur MCP de bourse. Ni terminal ni écriture."""
     mcp = {"mcpServers": {"bourse": {"command": sys.executable, "args": [str(racine / "outils_mcp.py")],
-                                 "env": {"BOT_ENQUETE": enquete}}}}
+                                 "env": {"BOT_ENQUETE": enquete, "BOT_PROFIL": os.environ.get("BOT_PROFIL", "")}}}}
     return ["--tools", "WebSearch,WebFetch,Agent", "--mcp-config", json.dumps(mcp), "--agents", json.dumps(AGENTS),
             "--allowedTools", "WebSearch", *[f"WebFetch(domain:{h})" for d in SITES for h in (d, f"www.{d}")],
             "mcp__bourse__societe", "mcp__bourse__filtre", "mcp__bourse__actualites", "Agent"]

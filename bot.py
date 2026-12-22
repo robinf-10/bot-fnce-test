@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import csv
 import fcntl
+import io
 import json
 import os
 import re
@@ -43,6 +44,7 @@ STRATEGIES = DONNEES / "strategies.json"
 ORDRES = DATA / "ordres.csv"
 EXECUTIONS = DATA / "executions.csv"
 PRIX = DATA / "prix.csv"
+PRIX_MARCHE = DATA / "prix_marche.csv"  # une fois par heure : les titres de la liste large que personne ne détient
 ALERTES = DATA / "alertes.csv"
 WATCHLIST = DATA / "watchlist.txt"
 VERSEMENTS = DATA / "versements.csv"
@@ -181,6 +183,16 @@ def lire_strategies() -> dict[str, dict]:
 SUFFIXE_JUMEAU = mixte.JUMEAU
 
 
+def liste_large(jour: date | None = None) -> dict[str, list[str]]:
+    """{profil: toutes les actions achetables} (univers_direct.json), dès sa date `depuis` ; sans `jour`, même avant.
+    Un seul fichier et une seule date pour l'agent, son jumeau et son mixte : aucun n'a plus de choix que les autres."""
+    try:
+        u = json.loads((DONNEES / "univers_direct.json").read_text(encoding="utf-8"))
+        return u["titres"] if jour is None or jour.isoformat() >= u["depuis"] else {}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
 def jumeaux(strats: dict, profils: list[str], jour: date | None = None, depuis: str = "") -> dict[str, dict]:
     """Le bot jumeau de chaque profil piloté par un agent : la stratégie de base de son écurie (ecuries.json),
     jouée sans IA avec les mêmes versements. C'est le témoin de l'agent (guide/criteres-septembre.md)."""
@@ -190,7 +202,7 @@ def jumeaux(strats: dict, profils: list[str], jour: date | None = None, depuis: 
         brut = json.loads((DONNEES / "ecuries.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    res = {}
+    res, large = {}, liste_large(jour) if jour else {}
     for p in profils:
         e = brut.get(p)
         if not isinstance(e, dict) or not isinstance(e.get("base"), dict):
@@ -198,6 +210,8 @@ def jumeaux(strats: dict, profils: list[str], jour: date | None = None, depuis: 
         if p in strats and strategies.pilote_par_bot(strats[p]):
             continue  # déjà joué par un bot : pas d'agent à comparer
         base = {k: v for k, v in e["base"].items() if k != "hypotheses"}
+        if p in large and "univers" in base:
+            base["univers"] = large[p]
         if not strategies.valider(base) and strategies.pilote_par_bot(base):
             res[p + SUFFIXE_JUMEAU] = base
     return res
@@ -324,6 +338,23 @@ def completer_veilles(cours: dict[str, dict], historique: list[dict]) -> None:
         i, prix = cours.get(h["ticker"]), compta._f(h["cours_eur"])
         if i and i["devise"] == "EUR" and prix > 0 and i["jour_veille"] < h["date"] < i["jour"]:
             i["cloture_veille_eur"], i["jour_veille"] = prix, h["date"]
+
+
+JOURS_SANS_COURS = 5
+
+
+def completer_disparus(cours: dict[str, dict], detenus: set[str], historique: list[dict], vus: dict[str, str], jour: date) -> None:
+    """Une société rachetée n'a plus de cours : son dernier cours connu la remplace après 5 jours, comme dans les rejeux.
+    Sinon l'algo qui la détient attendrait ce cours pour toujours, sans plus rien investir. `vus` : {ticker: absent depuis}."""
+    absents = {t for t in detenus if t not in cours}
+    for t in set(vus) - absents:
+        del vus[t]
+    for t in absents:
+        depuis = date.fromisoformat(vus.setdefault(t, jour.isoformat()))
+        dernier = next((compta._f(h["cours_eur"]) for h in reversed(historique) if h["ticker"] == t), 0)
+        if (jour - depuis).days >= JOURS_SANS_COURS and dernier:
+            cours[t] = {"cours_eur": dernier, "devise": "EUR", "cours_brut": dernier, "cloture_veille_eur": dernier,
+                        "jour": jour.isoformat(), "jour_veille": depuis.isoformat()}
 
 
 def formater_actus(ticker: str, articles: list[dict], maintenant: datetime, jours: int = 7) -> str | None:
@@ -515,6 +546,23 @@ def detecter_alertes(cours: dict[str, dict], seuil_pct: float, deja: set[str],
     return alertes
 
 
+SAUT_ABERRANT = 4  # +300 % en un jour : une erreur de Yahoo, pas un cours ; même seuil que les rejeux
+COUVERTURE_MIN = 0.95
+
+
+def une_seule_fois(lire):
+    """Les algos d'un même passage lisent les mêmes données : un seul téléchargement, donc le même classement pour le jumeau
+    et son mixte. Une liste reçue à moins de 95 % n'est pas classée : les absents fausseraient le choix."""
+    lus = {}
+
+    def lecture(tickers: list[str]) -> dict:
+        if manque := [t for t in tickers if t not in lus]:
+            lus.update(lire(manque))
+        res = {t: lus[t] for t in tickers if t in lus}
+        return res if len(tickers) < 50 or len(res) >= COUVERTURE_MIN * len(tickers) else {}
+    return lecture
+
+
 def recuperer_historique(tickers: list[str]) -> dict[str, list[float]]:
     """Clôtures quotidiennes sur 13 mois, dividendes réinvestis (pour le classement momentum)."""
     import yfinance as yf
@@ -528,9 +576,11 @@ def recuperer_historique(tickers: list[str]) -> dict[str, list[float]]:
     res = {}
     for t in tickers:
         try:
-            res[t] = [float(x) for x in df[t]["Close"].dropna()]
+            c = [float(x) for x in df[t]["Close"].dropna()]
         except KeyError:
-            pass
+            continue
+        if all(b <= SAUT_ABERRANT * a for a, b in zip(c, c[1:])):
+            res[t] = c
     return res
 
 
@@ -538,18 +588,20 @@ def recuperer_rendements(tickers: list[str]) -> dict[str, float]:
     """Rendement du dividende : dividendes versés sur 365 jours / dernier cours non ajusté (même devise)."""
     import yfinance as yf
 
+    try:
+        df = yf.download(tickers, period="13mo", interval="1d", progress=False, auto_adjust=False, actions=True,
+                         group_by="ticker", threads=True)
+    except Exception as e:
+        print(f"[dividendes] {e}", file=sys.stderr)
+        return {}
     res = {}
     for t in tickers:
         try:
-            tk = yf.Ticker(t)
-            cours = tk.history(period="5d", auto_adjust=False)["Close"].dropna()
-            if not len(cours):
-                continue
-            div = tk.dividends
-            div = div[div.index > cours.index[-1] - timedelta(days=365)]
-            res[t] = float(div.sum()) / float(cours.iloc[-1])
-        except Exception as e:  # un ticker raté : pas classé aujourd'hui
-            print(f"[dividendes] {t} : {e}", file=sys.stderr)
+            cours, div = df[t]["Close"].dropna(), df[t]["Dividends"].dropna()
+        except KeyError:
+            continue
+        if len(cours):
+            res[t] = float(div[div.index > cours.index[-1] - timedelta(days=365)].sum()) / float(cours.iloc[-1])
     return res
 
 
@@ -579,8 +631,10 @@ def dividendes_nouveaux(par_ticker: dict, prix: list[dict], connus: list[dict], 
 
 def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: dict, etat: dict,
                     historique=recuperer_historique, executions: list[dict] = (),
-                    rendements=recuperer_rendements) -> list[dict]:
-    """Une fois par jour ouvré et par profil : les ordres imposés par strategies.json."""
+                    rendements=recuperer_rendements, lire_cours=recuperer_cours) -> list[dict]:
+    """Une fois par jour ouvré et par profil : les ordres imposés par strategies.json. Un titre choisi dans la liste large
+    n'a pas encore de cours : il est demandé ici et ajouté à `cours`."""
+    historique, rendements = une_seule_fois(historique), une_seule_fois(rendements)
     faits = set(etat.get("strategies_faites", {}).get(jour.isoformat(), []))
     prix = {t: i["cours_eur"] for t, i in cours.items()}
     nouveaux = []
@@ -601,6 +655,9 @@ def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: d
                 continue  # historique incomplet : réessayer au passage suivant
             if "classement" in strat:
                 print(f"[momentum] {profil} : " + ", ".join(f"{t} {sc:+.1%}" for t, sc in strat["classement"]))
+        if manque := [t for t in strat["cibles"] if t not in prix]:
+            cours.update(lire_cours(manque, etat.setdefault("devises", {})))
+            prix = {t: i["cours_eur"] for t, i in cours.items()}
         if any(t not in prix for t in strat["cibles"]):
             continue  # réessayer au passage suivant
         bloques = strategies.bloques_par_stops(
@@ -637,15 +694,16 @@ A_REVEILLER: list[tuple[str, list[str]]] = []
 DEMARRAGE = reveil.DEMARRAGE
 
 
-def file_du_jour(etat: dict, maintenant: datetime, cfg: dict, agents: list[str]) -> dict[str, list[str]]:
-    """La file des réveils : vidée chaque jour, sauf le réveil de départ, reporté jusqu'à ce que l'agent l'ait eu."""
+def file_du_jour(etat: dict, maintenant: datetime, cfg: dict, agents: list[str],
+                 versements: list[dict] = ()) -> dict[str, list[str]]:
+    """La file des réveils : vidée chaque jour, sauf le départ et le versement du mois, reportés jusqu'à ce que l'agent les ait eus."""
     jour = maintenant.date().isoformat()
     if etat.get("file_jour") != jour:
         reportes = {}
         for profil, e in etat.get("file_reveils", {}).items():
-            if DEMARRAGE in e:
-                reportes[profil] = [DEMARRAGE]
-            if n := sum(x != DEMARRAGE for x in e):
+            if gardes := [x for x in e if reveil.a_reporter(x)]:
+                reportes[profil] = gardes
+            if n := sum(not reveil.a_reporter(x) for x in e):
                 print(f"[reveil] {profil} : {n} événement(s) d'hier abandonné(s), quota atteint")
         etat["file_reveils"], etat["file_jour"] = reportes, jour
     file, depart = etat["file_reveils"], cfg.get("mesure_depuis") or ""
@@ -654,17 +712,33 @@ def file_du_jour(etat: dict, maintenant: datetime, cfg: dict, agents: list[str])
         for profil in sorted(agents):
             file.setdefault(profil, []).append(DEMARRAGE)
         etat["demarrage_fait"] = jour
+    # l'algo investit le versement du mois tout seul : sans ce réveil, l'argent de l'agent dormirait jusqu'à une alerte
+    dernier = max((v["date"] for v in versements if v["date"] <= jour), default="")
+    if dernier > etat.get("versement_annonce", "2026-12-31"):
+        for profil in sorted(agents):
+            file.setdefault(profil, []).append(f"{reveil.VERSEMENT} du {dernier} : place cet argent selon ta doctrine, "
+                                               "ou garde-le si elle le justifie.")
+        etat["versement_annonce"] = dernier
     return file
 
 
 def lancer_reveil(file: dict, journal: dict, maintenant: datetime, cfg: dict) -> None:
     """Lance en arrière-plan le réveil du prochain profil en file, si les quotas le permettent."""
-    if not file or reveil_en_cours() or reveil.mode_effectif(cfg, depense_du_jour(maintenant.date()), maintenant) == "arret":
+    if not file or reveil_en_cours():
+        return
+    mode = reveil.mode_effectif(cfg, depense_du_jour(maintenant.date()), maintenant)
+    if mode == "arret":
         return  # en arrêt, la file attend (elle est vidée le lendemain) sans consommer de quota
-    profil = reveil.prochain(file, journal, maintenant, cfg)
+    # en économe, tout achat est refusé : le départ et le versement attendent un jour où l'agent peut investir comme l'algo
+    pretes = file if mode == "complet" else {p: r for p, e in file.items() if (r := [x for x in e if not reveil.a_reporter(x)])}
+    profil = reveil.prochain(pretes, journal, maintenant, cfg)
     if profil is None:
         return
-    evenements = file.pop(profil)
+    evenements = pretes[profil]
+    if reste := [x for x in file[profil] if x not in evenements]:
+        file[profil] = reste
+    else:
+        del file[profil]
     journal["par_profil"].setdefault(profil, []).append(maintenant.isoformat(timespec="seconds"))
     if os.environ.get("BOT_REVEIL_SYNCHRONE"):  # GitHub Actions : pas de processus détaché, on réveille après le passage
         A_REVEILLER.append((profil, evenements))
@@ -749,7 +823,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         debut = time.time()
         maintenant = datetime.now().astimezone()
         jour = maintenant.date()
-        cours = {p["ticker"]: compta._f(p["cours_eur"]) for p in lire_csv(PRIX)}
+        cours = {p["ticker"]: compta._f(p["cours_eur"]) for p in lire_csv(PRIX_MARCHE) + lire_csv(PRIX)}
 
         def situation():
             ordres = lire_csv(ORDRES)
@@ -768,11 +842,14 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
         textes["part_pea"] = compta.part_pea(cfg["part_pea_pct"], profil)
 
+        large = liste_large(jour).get(profil, [])
+
         def dossier(univers: list[str]) -> tuple[str, list[str]]:
             return reveil.construire_prompt(profil, evenements, compte, resume, ordres, cours, lire_csv(NOTES), textes,
-                                            maintenant, univers)
+                                            maintenant, univers, large)
 
-        prompt, autorises = dossier(univers_du_profil(profil, cfg))
+        # une liste de 500 titres ne se lit pas : l'agent voit les siens et ses ETF, et cherche les autres avec `filtre`
+        prompt, autorises = dossier([t for t in univers_du_profil(profil, cfg) if t not in set(large)])
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil,
                  "evenements": " | ".join(evenements)[:500], "ordres_acceptes": 0, "ordres_refuses": "", "mode": mode}
         reponse = None
@@ -898,6 +975,7 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
 
 
 def reveiller(profil: str, evenements: list[str], cfg: dict, sync: bool) -> dict:
+    os.environ["BOT_PROFIL"] = profil.removesuffix(mixte.SUFFIXE)  # l'outil `filtre` trie la liste de ce profil
     if profil.endswith(mixte.SUFFIXE):
         return faire_reveil_mixte(profil, cfg, sync)
     return faire_reveil(profil, evenements, cfg, sync)
@@ -935,6 +1013,27 @@ def git_push(fichiers: list[Path], message: str) -> None:
 
 # ---------- passage ----------
 
+def relever_marche(deja: set[str], etat: dict, maintenant: datetime, cfg: dict, lire=recuperer_cours) -> None:
+    """Une fois par heure de Bourse, les cours de la liste large, à part : une panne ici ne touche ni les ordres ni les comptes."""
+    autres = sorted({t for l in liste_large().values() for t in l} - deja)
+    if (not autres or maintenant.weekday() > 4 or not 9 <= maintenant.hour <= 22
+            or time.time() - etat.get("dernier_marche", 0) < cfg["minutes_entre_commits_prix"] * 60):
+        return
+    etat["dernier_marche"] = time.time()  # même en échec : on n'insiste pas auprès de Yahoo
+    try:  # la liste ne contient que des dollars (New York) et des euros : pas besoin de demander chaque devise
+        with contextlib.redirect_stderr(io.StringIO()):
+            cours = lire(autres, {t: "EUR" if "." in t else "USD" for t in autres})
+    except Exception as e:
+        print(f"[marche] {type(e).__name__}", file=sys.stderr)
+        return
+    print(f"[marche] {len(cours)} cours sur {len(autres)}")
+    if len(cours) >= len(autres) / 2:
+        ecrire_csv(PRIX_MARCHE, CHAMPS_PRIX, [{
+            "ticker": t, **i, "maj": maintenant.isoformat(timespec="seconds"),
+            "variation_pct": round((i["cours_eur"] / i["cloture_veille_eur"] - 1) * 100, 2) if i["cloture_veille_eur"] else "",
+        } for t, i in sorted(cours.items())])
+
+
 def passage(cfg: dict, sync: bool) -> None:
     maintenant = datetime.now().astimezone()
     if sync:
@@ -963,17 +1062,23 @@ def passage(cfg: dict, sync: bool) -> None:
     detenus = {t for c in comptes.values() for q in (c, c["pea"]) for t in q["positions"]}
     cibles = {t for s in strats.values() for cle in ("cibles", "socle") if isinstance(s.get(cle), dict)
               for t in s[cle]}
-    cibles |= {t for s in strats.values() if isinstance(s.get("univers"), list) for t in s["univers"]}
-    # un titre vendu reste suivi dix jours : son dernier dividende peut être publié après la vente
-    vus = {c["ticker"] for c in lire_candidats()} | {
-        e["ticker"] for e in historiques if e["date_heure"][:10] >= (jour - timedelta(days=10)).isoformat()}
+    larges = liste_large(jour)
+    cibles |= {t for p, s in strats.items() if isinstance(s.get("univers"), list)
+               and p.removesuffix(SUFFIXE_JUMEAU).removesuffix(mixte.SUFFIXE) not in larges for t in s["univers"]}
+    # un titre vendu, ou dont l'achat a été freiné, reste suivi : la décision est notée jusqu'à un an plus tard
+    limite = (jour - timedelta(days=max(compta.HORIZONS) + 15)).isoformat()
+    vus = {c["ticker"] for c in lire_candidats()} | {e["ticker"] for e in historiques if e["date_heure"][:10] >= limite}
+    vus |= {o["ticker"].strip() for o in ordres if o["cree_le"] >= limite}
     tickers = tickers_suivis(ordres, detenus | cibles | vus | {cfg["ticker_reference"]})
     if not tickers:
         print("Aucun ticker à suivre.")
         return
     devises = etat.setdefault("devises", {})
     cours = recuperer_cours(tickers, devises)
-    completer_veilles(cours, lire_csv(HISTO_PRIX))
+    histo_prix = lire_csv(HISTO_PRIX)
+    completer_veilles(cours, histo_prix)
+    completer_disparus(cours, detenus, histo_prix, etat.setdefault("sans_cours", {}), jour)
+    relever_marche(set(cours), etat, maintenant, cfg)
 
     prix_actuels = {t: i["cours_eur"] for t, i in cours.items()}
     for profil, strat in strats.items():  # à chaque passage : un stop n'attend pas
@@ -999,7 +1104,8 @@ def passage(cfg: dict, sync: bool) -> None:
         evts, orphelines = reveil.choisir(executions, alertes, ordres, comptes, pilotes)
         if orphelines:  # journaux publics : le nombre, pas le message (il nomme le titre)
             print(f"[reveil] {len(orphelines)} alerte(s) sans profil concerné (à voir en séance)")
-        file = file_du_jour(etat, maintenant, cfg, [p.removesuffix(SUFFIXE_JUMEAU) for p in doubles])
+        file = file_du_jour(etat, maintenant, cfg, [p.removesuffix(SUFFIXE_JUMEAU) for p in doubles],
+                            lire_csv(VERSEMENTS))
         for profil, e in evts.items():
             file.setdefault(profil, []).extend(e)
         for profil, depuis in etat["mixte_en_attente"].items():
@@ -1046,11 +1152,11 @@ def passage(cfg: dict, sync: bool) -> None:
 
     fichiers, message = [], "bot : état"
     if statuts_changes or alertes or bilan:
-        fichiers = [ORDRES, EXECUTIONS, ALERTES, PRIX, COMPTES, POSITIONS, HISTO_PRIX, HISTO_COMPTES, NOTES, BILAN, ACTUS, CANDIDATS, MIXTE,
+        fichiers = [ORDRES, EXECUTIONS, ALERTES, PRIX, PRIX_MARCHE, COMPTES, POSITIONS, HISTO_PRIX, HISTO_COMPTES, NOTES, BILAN, ACTUS, CANDIDATS, MIXTE,
                     DIVIDENDES]
         message = f"bot : {len(executions)} ordre(s), {len(alertes)} alerte(s)" + (", bilan" if bilan else "")
     elif time.time() - etat.get("dernier_commit_prix", 0) >= cfg["minutes_entre_commits_prix"] * 60:
-        fichiers, message = [PRIX, COMPTES, POSITIONS], "bot : cours"
+        fichiers, message = [PRIX, PRIX_MARCHE, COMPTES, POSITIONS], "bot : cours"
     if sync and fichiers:
         etat["dernier_commit_prix"] = time.time()
     ecrire_etat(etat)

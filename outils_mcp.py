@@ -4,7 +4,7 @@ Lecture seule, sans dépendance en plus de yfinance. Trois outils :
 - societe(ticker) : le dossier d'un titre (valorisation, dette, dividende, cours passés, fréquence de réussite, comptes
   officiels de la SEC avec leur date de dépôt, prochains résultats avec le nombre de jours qui restent, actualités du moment) ;
 - actualites(recherche) : cherche un mot, un nom ou un ticker dans les titres d'actualité du soir de tout le marché ;
-- filtre(...) : trie les titres connus du projet (suivis, univers des stratégies et des écuries) selon des critères.
+- filtre(...) : trie les titres que le profil peut acheter (univers_direct.json ; sinon les titres connus du projet) selon des critères.
 Lancé par `claude -p --mcp-config`, jamais à la main. Chaque titre consulté est noté dans le fichier BOT_ENQUETE : le bot
 refuse un achat dont le dossier n'a pas été ouvert.
 """
@@ -35,14 +35,16 @@ OUTILS = [
                     "client, un fournisseur, un concurrent ou un thème. Renvoie au plus 20 titres.",
      "inputSchema": {"type": "object", "properties": {"recherche": {"type": "string"}}, "required": ["recherche"]}},
     {"name": "filtre",
-     "description": "Filtre les titres connus du projet. Critères optionnels (en %) : perf_1m_min, perf_1m_max, "
+     "description": "Filtre les titres que tu peux acheter. Critères optionnels (en %) : perf_1m_min, perf_1m_max, "
                     "perf_12m_min, perf_12m_max, sous_plus_haut_min (ex. 20 = au moins 20 % sous le plus haut "
-                    "d'un an), volatilite_max. Tri : 'perf_1m', 'perf_12m', 'volatilite' "
-                    "ou 'sous_plus_haut'. Renvoie au plus 15 lignes.",
+                    "d'un an), volatilite_max, rendement_min et rendement_max (dividende sur un an) ; secteur, en français "
+                    "(Technologie, Finance, Santé, Énergie, Industrie, Immobilier, Matériaux, Services publics, Consommation de "
+                    "base, Consommation cyclique, Communication et médias). Tri : 'perf_1m', 'perf_12m', 'volatilite', "
+                    "'rendement' ou 'sous_plus_haut'. Renvoie au plus 15 lignes.",
      "inputSchema": {"type": "object", "properties": {
          **{k: {"type": "number"} for k in ("perf_1m_min", "perf_1m_max", "perf_12m_min", "perf_12m_max",
-                                           "sous_plus_haut_min", "volatilite_max")},
-         "tri": {"type": "string"}}}},
+                                           "sous_plus_haut_min", "volatilite_max", "rendement_min", "rendement_max")},
+         "secteur": {"type": "string"}, "tri": {"type": "string"}}}},
 ]
 
 
@@ -152,7 +154,14 @@ def _tickers_json(x) -> list[str]:
     return out + [t for k, v in x.items() if k not in ("univers", "cibles", "socle") for t in _tickers_json(v)]
 
 
-def mesures(closes) -> dict:
+def titres_du_profil() -> list[str]:
+    try:
+        return json.loads((DONNEES / "univers_direct.json").read_text(encoding="utf-8"))["titres"][os.environ.get("BOT_PROFIL", "")]
+    except (OSError, ValueError, KeyError):
+        return tickers_connus()
+
+
+def mesures(closes, dividendes=None) -> dict:
     c = closes.dropna()
     if len(c) < 60:
         return {}
@@ -160,18 +169,20 @@ def mesures(closes) -> dict:
     return {"perf_1m": 100 * (c.iloc[-1] / c.iloc[max(0, len(c) - 22)] - 1),
             "perf_12m": 100 * (c.iloc[-1] / c.iloc[max(0, len(c) - 253)] - 1),
             "volatilite": 100 * float(r.std()) * 252 ** 0.5,
-            "sous_plus_haut": 100 * (1 - c.iloc[-1] / c.iloc[-252:].max())}
+            "sous_plus_haut": 100 * (1 - c.iloc[-1] / c.iloc[-252:].max()),
+            "rendement": 100 * float(dividendes.iloc[-252:].sum()) / float(c.iloc[-1]) if dividendes is not None else None}
 
 
 def appliquer_filtre(lignes: dict[str, dict], criteres: dict) -> list[tuple[str, dict]]:
     def ok(m):
         for cle, (mes, sens) in {"perf_1m_min": ("perf_1m", 1), "perf_1m_max": ("perf_1m", -1),
                                  "perf_12m_min": ("perf_12m", 1), "perf_12m_max": ("perf_12m", -1),
-                                 "sous_plus_haut_min": ("sous_plus_haut", 1), "volatilite_max": ("volatilite", -1)}.items():
+                                 "sous_plus_haut_min": ("sous_plus_haut", 1), "volatilite_max": ("volatilite", -1),
+                                 "rendement_min": ("rendement", 1), "rendement_max": ("rendement", -1)}.items():
             if cle in criteres and (m.get(mes) is None or sens * (m[mes] - criteres[cle]) < 0):
                 return False
-        return True
-    tri = criteres.get("tri") if criteres.get("tri") in ("perf_1m", "perf_12m", "volatilite", "sous_plus_haut") else "perf_12m"
+        return not criteres.get("secteur") or str(criteres["secteur"]).lower() == m.get("secteur", "").lower()
+    tri = criteres.get("tri") if criteres.get("tri") in ("perf_1m", "perf_12m", "volatilite", "sous_plus_haut", "rendement") else "perf_12m"
     garde = [(t, m) for t, m in lignes.items() if m and ok(m)]
     return sorted(garde, key=lambda x: -(x[1].get(tri) or 0) if tri != "volatilite" else x[1].get(tri) or 0)[:15]
 
@@ -179,17 +190,23 @@ def appliquer_filtre(lignes: dict[str, dict], criteres: dict) -> list[tuple[str,
 def filtre(criteres: dict) -> str:
     import yfinance as yf
 
-    tickers = tickers_connus()
+    tickers = titres_du_profil()
     if not tickers:
         return "Aucun titre connu."
-    px = yf.download(tickers, period="14mo", auto_adjust=True, progress=False, threads=True)["Close"]
-    lignes = {t: mesures(px[t]) for t in tickers if t in px}
+    df = yf.download(tickers, period="14mo", auto_adjust=True, actions=True, progress=False, threads=True)
+    px, div = df["Close"], df["Dividends"]
+    try:
+        carte = json.loads((DONNEES / "tableau" / "carte.json").read_text(encoding="utf-8"))["titres"]
+    except (OSError, ValueError, KeyError):
+        carte = {}
+    lignes = {t: m | {"secteur": carte.get(t, {}).get("f", ""), "nom": carte.get(t, {}).get("n", "")}
+              for t in tickers if t in px and (m := mesures(px[t], div[t].fillna(0)))}
     res = appliquer_filtre(lignes, criteres)
     if not res:
         return f"Aucun des {len(lignes)} titres connus ne passe ces critères."
-    l = [f"{len(res)} titre(s) sur {len(lignes)} connus (perf 1 mois / 12 mois, volatilité, écart au plus haut d'un an) :"]
-    l += [f"- {t} : {m['perf_1m']:+.1f} % / {m['perf_12m']:+.1f} %, vol {m['volatilite']:.0f} %, "
-          f"-{m['sous_plus_haut']:.0f} % du plus haut" for t, m in res]
+    l = [f"{len(res)} titre(s) sur {len(lignes)} connus (perf 1 mois / 12 mois, volatilité, écart au plus haut d'un an, dividende) :"]
+    l += [f"- {t} ({m['nom'] or '?'}, {m['secteur'] or '?'}) : {m['perf_1m']:+.1f} % / {m['perf_12m']:+.1f} %, vol {m['volatilite']:.0f} %, "
+          f"-{m['sous_plus_haut']:.0f} % du plus haut, dividende {m['rendement']:.1f} %" for t, m in res]
     return "\n".join(l)
 
 

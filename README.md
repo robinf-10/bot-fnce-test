@@ -52,6 +52,9 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
 la stratégie de base de son écurie (`ecuries.json`) avec les mêmes versements, depuis `mesure_depuis`. Ce
 jour-là, à `heure_demarrage`, chaque agent est réveillé une fois pour investir sa liquidité.
 
+**Liste large** (`univers_direct.json` dans les données, dès sa date `depuis`) : les actions achetables par l'agent, son jumeau et son
+mixte, la même pour les trois. L'agent la trie avec l'outil `filtre` ; ses cours sont relevés à part, une fois par heure (`prix_marche.csv`).
+
 **Mixte** (`mixte.py`, à partir de `mixte_depuis`) : « <profil> (mixte) » part d'une copie du compte du jumeau et joue la même
 stratégie, mais un agent examine chaque ordre avant son départ. Il confirme, réduit, reporte ou bloque ; un frein doit
 citer un fait daté et sa source. Sans avis au bout de 3 heures, l'ordre passe tel quel. Les stops ne sont pas freinables.

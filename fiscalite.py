@@ -28,7 +28,8 @@ REPORT_PERTES_ANS = 10
 
 # Éligibilité PEA : hypothèse à vérifier chez le courtier avant tout achat réel.
 ETF_PEA = {"DCAM.PA", "PSP5.PA", "PUST.PA", "MEUD.PA", "PTPXE.PA", "PAEEM.PA", "CG1.PA"}
-NON_PEA = {"4GLD.DE", "XEON.DE", "IBGL.AS", "PMEH.PA"}  # or, monétaire, obligations, immobilier
+NON_PEA = {"4GLD.DE", "XEON.DE", "IBGL.AS", "PMEH.PA",  # or, monétaire, obligations, immobilier
+           "URW.PA"}  # foncière cotée (SIIC) : hors PEA par prudence, texte officiel pas encore relu
 SUFFIXES_UE = (".PA", ".DE", ".AS", ".MI", ".MC", ".BR", ".HE", ".LS", ".IR", ".VI")
 
 
