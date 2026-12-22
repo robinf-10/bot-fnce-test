@@ -36,6 +36,24 @@ def eligible_pea(ticker: str) -> bool:
     return ticker in ETF_PEA or (ticker.endswith(SUFFIXES_UE) and ticker not in NON_PEA)
 
 
+# Taxe sur les transactions financières : 0,4 % du prix d'achat, frais non compris, sur les sociétés françaises de plus
+# d'un milliard d'euros ; ni les ETF, ni les ventes. Comptée en PEA aussi : le texte ne distingue pas les comptes.
+# Taux : https://bofip.impots.gouv.fr/node/367607 ; liste pour 2027, vérifiée le 22/12/2026 :
+# https://bofip.impots.gouv.fr/bofip/9789-PGP.html/identifiant=BOI-ANNX-000467-20261216
+# shortcut: seulement les titres suivis et les membres du CAC 40, à compléter si un profil en achète d'autres, et à relire
+# chaque mois de décembre (Airbus, STMicro, ArcelorMittal, Stellantis, Euronext et Eurofins ont leur siège hors de France).
+COUTS_REELS_DEPUIS = "2027-01-01"  # la taxe et les dividendes comptent à partir de ce jour, jamais avant
+TAXE_ACHAT_PCT = 0.4
+TAXES = {f"{t}.PA" for t in (
+    "AC ACA AF AI ALO BN BNP BVI CA CAP CS DG DSY EDEN EL EN ENGI FGR FR GLE HO KER LI LR MC ML OR ORA PUB RI RMS RNO "
+    "SAF SAN SGO SOI SU SW TEP TTE URW VIE VIV VK").split()}
+
+
+def cout_achat_pct(ticker: str, jour, frais_pct: float) -> float:
+    """Ce qu'un achat coûte en plus de son montant, en % : les frais, et la taxe si le titre y est soumis."""
+    return frais_pct + (TAXE_ACHAT_PCT if ticker in TAXES and str(jour)[:10] >= COUTS_REELS_DEPUIS else 0)
+
+
 def _f(x) -> float:
     try:
         return float(x)

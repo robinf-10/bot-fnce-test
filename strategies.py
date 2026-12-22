@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 from datetime import date
 
+import fiscalite
+
 RYTHMES = {"immediat", "hebdo"}  # hebdo = le lundi
 JOURS_PAR_MOIS = 21  # séances de bourse
 MOIS_MAX = 12  # historique disponible en direct : 13 mois
@@ -196,7 +198,8 @@ def ordres_du_jour(profil: str, strat: dict, compte: dict, cours: dict[str, floa
     if not somme:
         return ordres
     for t, m in poids.items():
-        montant = int(min(budget * m / somme, manques[t] or budget) / (1 + frais_pct / 100) * 100) / 100
+        montant = int(min(budget * m / somme, manques[t] or budget)
+                      / (1 + fiscalite.cout_achat_pct(t, jour, frais_pct) / 100) * 100) / 100
         if montant >= min_ordre:
             n += 1
             ordres.append(_ordre(profil, jour, f"auto{n}", "ACHAT_MARCHE", t,

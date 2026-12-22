@@ -9,7 +9,8 @@ et le PEA (`pea`), qui reçoit `part_pea_pct` de chaque versement daté d'après
 plus-value en CTO compte l'impôt (flat tax) sur le cumul de l'année (gains moins pertes ; une perte restante se
 reporte 10 ans) ; l'impôt d'une année ne sort de la liquidité qu'au 15/09 de l'année suivante (solde de l'impôt
 sur le revenu), comme dans la vraie vie : `impots` est l'impôt dû, `impots_payes` ce qui est déjà sorti.
-Rien n'est retiré en PEA (les comptes valent « sans rien retirer »). Les dividendes ne sont pas versés par le bot.
+Rien n'est retiré en PEA (les comptes valent « sans rien retirer »). Depuis le 01/01/2027 (`fiscalite.COUTS_REELS_DEPUIS`),
+les dividendes de data/dividendes.csv sont versés, et la taxe française sur les achats est dans `frais_eur`.
 """
 
 from __future__ import annotations
@@ -41,7 +42,8 @@ def poche(c: dict, enveloppe: str | None) -> dict:
 
 
 def calculer_comptes(profils: list[str], versements: list[dict], executions: list[dict],
-                     jour: date, parts_pea: dict | None = None, pea_depuis: str = "") -> dict[str, dict]:
+                     jour: date, parts_pea: dict | None = None, pea_depuis: str = "",
+                     dividendes: list[dict] = ()) -> dict[str, dict]:
     """{profil: {verse, liquidite, positions: {ticker: {quantite, investi, cout}}, pea: {...}, impots, ...}}."""
     comptes = {}
     for p in profils:
@@ -56,11 +58,21 @@ def calculer_comptes(profils: list[str], versements: list[dict], executions: lis
         comptes[p] = {"verse": verse, "liquidite": verse - pea, "positions": {},
                       "pea": {"liquidite": pea, "positions": {}}, "impots": 0.0, "impots_ordres": {},
                       "fisc": {"annee": None, "realise": 0.0, "paye": 0.0, "reports": []}}
+    # un dividende va à qui détenait le titre la veille du détachement : il passe avant les ordres de ce jour-là
+    a_verser = sorted((d for d in dividendes if fiscalite.COUTS_REELS_DEPUIS <= d["date"] <= jour.isoformat()),
+                      key=lambda d: d["date"])
+    verses = dict.fromkeys(comptes, 0)
     for e in executions:
         c = comptes.get(e["profil"])
         if c is None:
             continue  # profil inconnu : signalé par verifier_ordre, pas compté
+        while verses[e["profil"]] < len(a_verser) and a_verser[verses[e["profil"]]]["date"] <= e["date_heure"][:10]:
+            _verser_dividende(c, a_verser[verses[e["profil"]]])
+            verses[e["profil"]] += 1
         _appliquer_une(c, e)
+    for p, c in comptes.items():
+        for d in a_verser[verses[p]:]:
+            _verser_dividende(c, d)
     for c in comptes.values():
         for an, m in c.get("impots_par_an", {}).items():
             if jour >= date(an + 1, *PAIEMENT_IMPOT):
@@ -93,6 +105,22 @@ def _impot_cto(c: dict, annee: int, gain: float) -> float:
     delta = round(du - f["paye"], 2)
     f["paye"] = du
     return delta
+
+
+def _verser_dividende(c: dict, d: dict) -> None:
+    """Crédite un dividende (brut, en euros par part) : impôt pris au versement en compte-titres, rien en PEA.
+
+    shortcut: versé le jour du détachement, pas quelques jours ou semaines après ; la retenue à la source étrangère est
+    supposée récupérée par le crédit d'impôt, donc ignorée, même en PEA où elle est perdue. À affiner si elle pèse."""
+    for q_poche in (c, c["pea"]):
+        brut = round(q_poche["positions"].get(d["ticker"], {}).get("quantite", 0.0) * _f(d["montant_eur"]), 2)
+        if brut <= 0:
+            continue
+        impot = round(brut * TAUX_CTO, 2) if q_poche is c else 0.0
+        q_poche["liquidite"] += brut - impot
+        c["impots"] = round(c["impots"] + impot, 2)
+        c["impots_payes"] = round(c.get("impots_payes", 0.0) + impot, 2)
+        c["dividendes"] = round(c.get("dividendes", 0.0) + brut, 2)
 
 
 def _appliquer_une(c: dict, e: dict) -> None:
@@ -188,12 +216,13 @@ def cours_le(historique: list[dict], ticker: str, jour: date) -> float | None:
 
 
 def noter(executions: list[dict], historique: list[dict], reference: str,
-          impots: dict[str, float] | None = None) -> list[dict]:
+          impots: dict[str, float] | None = None, dividendes: list[dict] = ()) -> list[dict]:
     """Note de chaque décision : écart (en points) avec la Référence sur 1, 7, 30, 90, 180 et 365 jours.
 
     Positive = mieux que d'acheter la Référence. Une vente est bonne si le titre baisse ensuite, moins ce
     qu'elle a coûté (frais et impôt payé, en points du montant) : garder ne coûte rien. Un achat paie les
-    mêmes frais que l'achat de la Référence, donc rien n'est retiré.
+    mêmes frais que l'achat de la Référence : seule la taxe sur les actions françaises est retirée. Les dividendes
+    détachés entre-temps comptent, puisque la Référence réinvestit les siens.
     shortcut: la Référence est prise à sa clôture du jour de l'ordre, pas à l'heure exacte ;
     passer à des cours horaires si les ordres intrajournaliers deviennent nombreux.
     """
@@ -210,9 +239,11 @@ def noter(executions: list[dict], historique: list[dict], reference: str,
             if None in (p, r, r0) or not p0:
                 ligne[f"note_{h}j"] = ""
                 continue
+            fin = (d0 + timedelta(days=h)).isoformat()
+            p += sum(_f(d["montant_eur"]) for d in dividendes if d["ticker"] == e["ticker"] and d0.isoformat() < d["date"] <= fin)
             ecart = (p / p0 - 1) - (r / r0 - 1)
             if e["operation"] == "Achat":
-                ligne[f"note_{h}j"] = round(100 * ecart, 2)
+                ligne[f"note_{h}j"] = round(100 * ecart - fiscalite.cout_achat_pct(e["ticker"], d0, 0), 2)
             else:
                 m = _f(e["montant_eur"])
                 cout = (_f(e.get("frais_eur") or 0) + (impots or {}).get(e["ordre_id"], 0.0)) / m if m else 0.0

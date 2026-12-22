@@ -29,7 +29,7 @@ import fiscalite
 
 TICKER_OK = re.compile(r"^[A-Z0-9][A-Z0-9.\-=^]{0,19}$")
 MAX_ORDRES = 3
-FRAIS = 1.005
+FRAIS_PCT = 0.5
 JOURS_SANS_RACHAT = 7  # calendaires (5 jours ouvrés) : pas de vente le matin et rachat le soir
 MODES = ("complet", "econome", "arret")
 DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Investis ta "
@@ -209,7 +209,8 @@ def _env(o: dict) -> str:
     return (o.get("enveloppe") or "CTO").strip().upper()
 
 
-def achats_reserves(profil: str, ordres: list[dict], cours: dict[str, float], enveloppe: str = "CTO") -> float:
+def achats_reserves(profil: str, ordres: list[dict], cours: dict[str, float], enveloppe: str = "CTO",
+                    jour: date | None = None) -> float:
     """Coût estimé des achats encore ouverts du profil dans une poche (pour ne pas promettre deux fois la même liquidité)."""
     total = 0.0
     for o in ordres:
@@ -220,8 +221,12 @@ def achats_reserves(profil: str, ordres: list[dict], cours: dict[str, float], en
         if not montant:
             prix = _n(o.get("seuil_eur")) or cours.get(o["ticker"].strip(), 0)
             montant = (_n(o.get("quantite")) or 0) * prix
-        total += montant * FRAIS
+        total += montant * _cout(o["ticker"].strip(), jour)
     return round(total, 2)
+
+
+def _cout(ticker: str, jour: date | None) -> float:
+    return 1 + fiscalite.cout_achat_pct(ticker, jour or date.today(), FRAIS_PCT) / 100
 
 
 def _n(x) -> float | None:
@@ -238,9 +243,10 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
     `univers` : les titres de la doctrine (écurie du profil), achetables même sans cours dans le message."""
     tickers = sorted(set(tickers_du_profil(profil, compte, ordres, evenements, set(cours) | set(univers)))
                      | set(univers))
-    reserve = achats_reserves(profil, ordres, cours)
+    jour = maintenant.date()
+    reserve = achats_reserves(profil, ordres, cours, jour=jour)
     pea = compte.get("pea") or {"liquidite": 0.0, "positions": {}}
-    reserve_pea = achats_reserves(profil, ordres, cours, "PEA")
+    reserve_pea = achats_reserves(profil, ordres, cours, "PEA", jour)
     l = [textes.get("fiche", ""), textes.get("regles", ""), ""]
     if textes.get("carnet"):
         l += ["## Ton carnet (notes que tu as laissées aux réveils précédents)", "", textes["carnet"], ""]
@@ -286,6 +292,10 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "heure de Paris) ; sinon il attend l'ouverture, au cours de ce moment-là.",
           "Achat : montant_eur (frais de 0,5 % en plus), la somme ne doit pas dépasser la liquidité libre. "
           "Vente : quantite, au plus ce que tu détiens. expire_le : AAAA-MM-JJ dans les 30 jours (null = 14 jours).",
+          *([f"Taxe française : {fiscalite.TAXE_ACHAT_PCT:g} % de plus à l'achat (jamais à la vente) pour "
+             f"{', '.join(t for t in tickers if t in fiscalite.TAXES) or 'aucun de ces tickers'} ; compte-la dans la liquidité. "
+             "Les dividendes arrivent dans la poche du titre, moins 31,4 % d'impôt en compte-titres, sans impôt en PEA."]
+            if jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS else []),
           f"Pas de rachat d'un titre que tu as vendu depuis moins de {JOURS_SANS_RACHAT} jours.",
           "Coûts : un aller-retour (achat puis vente) coûte environ 1 % de frais, et une vente avec plus-value "
           "en compte-titres coûte 31,4 % d'impôt sur le gain, prélevé le 15/09 de l'année suivante (en PEA, rien avant la sortie). "
@@ -336,7 +346,7 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
             vendus_recemment: set[str] = frozenset(), enquete: set[str] | None = None) -> tuple[list[dict], list[str]]:
     """(ordres acceptés au format data/ordres.csv, motifs de refus). `enquete` : titres dont le dossier a été ouvert."""
     acceptes, refus = [], []
-    libres = {env: compta.poche(compte, env)["liquidite"] - achats_reserves(profil, ordres, cours, env)
+    libres = {env: compta.poche(compte, env)["liquidite"] - achats_reserves(profil, ordres, cours, env, jour)
               for env in ("CTO", "PEA")}
     ventes = {}
     if reponse.get("decision") != "ordres":
@@ -361,7 +371,7 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
         if motif is None and typ.startswith("ACHAT") and enquete is not None and t not in enquete:
             motif = f"achat sans enquête (dossier `societe` de {t} pas ouvert)"
         if motif is None and typ.startswith("ACHAT"):
-            cout = _montant(o, cours) * FRAIS
+            cout = _montant(o, cours) * _cout(t, jour)
             if cout <= 0:
                 motif = "montant manquant"
             elif cout > libres[env] + 0.01:

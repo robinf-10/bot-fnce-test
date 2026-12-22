@@ -86,6 +86,69 @@ class TestAppliquer(unittest.TestCase):
         self.assertNotIn("CW8.PA", c["1 Passif"]["positions"])
 
 
+class TestCoutsReels(unittest.TestCase):
+    """Taxe française à l'achat et dividendes : à partir du 01/01/2027, jamais avant."""
+    V = [{"date": "2026-12-18", "montant_eur": "1000"}]
+
+    def executer(self, jour, ticker="MC.PA", type_ordre="ACHAT_MARCHE", detenu=()):
+        o = {"id": "1", "profil": "2 Value", "type": type_ordre, "ticker": ticker, "quantite": "1", "montant_eur": "",
+             "seuil_eur": "", "expire_le": "", "statut": "ouvert", "raison": ""}
+        c = compta.calculer_comptes(["2 Value"], self.V, list(detenu), jour)
+        return bot.traiter_ordres([o], {ticker: {"cours_eur": 100}}, 0.5, datetime(jour.year, jour.month, jour.day, 15), c)[0]
+
+    def test_taxe_seulement_a_l_achat_d_une_action_francaise_des_2027(self):
+        an = date(2027, 1, 4)
+        self.assertEqual(self.executer(date(2026, 12, 31))["frais_eur"], 0.5)
+        self.assertEqual(self.executer(an)["frais_eur"], 0.9)
+        for t in ("DCAM.PA", "AIR.PA", "MSFT"):  # ETF, siège aux Pays-Bas, États-Unis
+            self.assertEqual(self.executer(an, t)["frais_eur"], 0.5)
+        achat = ex("2 Value", ticker="MC.PA", q="1", cours="100", montant="100", frais="0.5")
+        self.assertEqual(self.executer(an, type_ordre="VENTE_MARCHE", detenu=[achat])["frais_eur"], 0.5)
+
+    def test_l_algo_garde_de_quoi_payer_la_taxe(self):
+        for jour in (date(2026, 12, 28), date(2027, 1, 4)):
+            c = compta.calculer_comptes(["2 Value"], self.V, [], jour)
+            strat = {"cibles": {"MC.PA": 0.5, "OR.PA": 0.5}, "rythme": "hebdo"}
+            prix = {"MC.PA": 531.37, "OR.PA": 347.91}
+            ordres = bot.strategies.ordres_du_jour("2 Value", strat, c["2 Value"], prix, jour, 0.5, 10)
+            faits = bot.traiter_ordres(ordres, {t: {"cours_eur": p} for t, p in prix.items()}, 0.5,
+                                       datetime(jour.year, jour.month, jour.day, 15), c)
+            self.assertEqual([o["statut"] for o in ordres], ["execute", "execute"])
+            self.assertEqual(len(faits), 2)
+            self.assertTrue(0 <= c["2 Value"]["liquidite"] < 1)
+
+    def test_dividende_a_qui_detenait_la_veille(self):
+        div = [{"date": "2026-12-28", "ticker": "MC.PA", "montant_eur": "9"},  # avant le départ : ignoré
+               {"date": "2027-02-10", "ticker": "MC.PA", "montant_eur": "5"},
+               {"date": "2027-06-01", "ticker": "MC.PA", "montant_eur": "5"}]  # pas encore détaché
+        def compte(quand, env="CTO", vente=None):
+            e = [{**ex("2 Value", ticker="MC.PA", q="2", cours="100", montant="200", frais="1", quand=quand), "enveloppe": env}]
+            if vente:
+                e.append({**ex("2 Value", "Vente", "MC.PA", "2", "100", "200", "1", vente), "enveloppe": env})
+            v = self.V + [{"date": "2027-01-01", "montant_eur": "1000"}]
+            return compta.calculer_comptes(["2 Value"], v, e, date(2027, 3, 1), {"2 Value": 100}, "2027-01-01", div)["2 Value"]
+        cto = compte("2026-12-21T15:00:00")
+        self.assertEqual((cto["liquidite"], cto["impots"], cto["impots_payes"]), (805.86, 3.14, 3.14))  # 10 € moins 31,4 %
+        pea = compte("2027-01-05T15:00:00", "PEA")
+        self.assertEqual((pea["pea"]["liquidite"], pea["impots"]), (809.0, 0.0))
+        self.assertEqual(compte("2027-02-10T09:30:00")["liquidite"], 799.0)  # acheté le jour du détachement : rien
+        self.assertEqual(compte("2026-12-21T15:00:00", vente="2027-02-10T09:30:00")["liquidite"], 1004.86)  # vendu ce jour-là : reçu
+        self.assertEqual(compte("2026-12-21T15:00:00", vente="2027-02-09T09:30:00")["liquidite"], 998.0)
+
+    def test_dividendes_en_euros_sans_doublon(self):
+        prix = [{"ticker": "KO", "cours_eur": "45", "cours_brut": "50"}, {"ticker": "X", "cours_eur": "", "cours_brut": ""}]
+        par = {"KO": {"2026-12-30": 0.5, "2027-03-12": 0.5, "2027-06-11": 0.6}, "X": {"2027-03-12": 1}}
+        self.assertEqual(bot.dividendes_nouveaux(par, prix, [{"date": "2027-06-11", "ticker": "KO"}], date(2027, 6, 30)),
+                         [{"date": "2027-03-12", "ticker": "KO", "montant_eur": 0.45}])
+
+    def test_note_compte_le_dividende_et_la_taxe(self):
+        h = [{"date": d, "ticker": t, "cours_eur": c} for d, t, c in (
+            ("2027-02-08", "DCAM.PA", 10), ("2027-02-15", "DCAM.PA", 10), ("2027-02-15", "MC.PA", 95))]
+        e = ex("2 Value", ticker="MC.PA", q="1", cours="100", montant="100", quand="2027-02-08T15:00:00")
+        div = [{"date": "2027-02-10", "ticker": "MC.PA", "montant_eur": "5"}]
+        self.assertEqual(compta.noter([e], h, "DCAM.PA", dividendes=div)[0]["note_7j"], -0.4)
+
+
 class TestOrdresAvecComptes(unittest.TestCase):
     def ordre(self, **kw):
         o = {"id": "1", "profil": "1 Passif", "type": "ACHAT_LIMITE", "ticker": "CW8.PA", "quantite": "",

@@ -28,6 +28,7 @@ from textwrap import shorten
 from zoneinfo import ZoneInfo
 
 import compta
+import fiscalite
 import mixte
 import reveil
 import strategies
@@ -55,6 +56,7 @@ ACTUS = DATA / "actus"
 REVEILS = DATA / "reveils.csv"
 REFLEXIONS = DATA / "reflexions.jsonl"  # le journal de réflexion : une ligne JSON par réveil
 MIXTE = DATA / "mixte.csv"  # chaque avis de l'agent sur un ordre de l'algo
+DIVIDENDES = DATA / "dividendes.csv"  # par part, au jour du détachement ; compta.py les verse à qui détenait le titre
 CANDIDATS = DATA / "candidats.json"  # petites valeurs avec une annonce officielle datée
 CARNETS = DATA / "carnets"  # un carnet par agent : ce qu'il veut retrouver au réveil suivant
 AGENTS = DONNEES / "agents"
@@ -77,6 +79,7 @@ CHAMPS_COMPTES = ["profil", "verse_eur", "liquidite_eur", "positions_eur", "tota
                   "pea_eur", "liquidite_pea_eur", "impots_eur"]
 CHAMPS_POSITIONS = ["profil", "enveloppe", "ticker", "quantite", "cours_eur", "valeur_eur", "investi_net_eur", "plus_value_eur"]
 CHAMPS_HISTO = ["date", "ticker", "cours_eur"]
+CHAMPS_DIVIDENDES = ["date", "ticker", "montant_eur"]
 CHAMPS_REVEILS = ["date_heure", "profil", "evenements", "decision", "ordres_acceptes", "ordres_refuses",
                   "explication", "lecon", "tokens_entree", "tokens_sortie", "cout_usd", "duree_s", "mode", "previsions",
                   "modele", "effort", "relecture"]
@@ -424,7 +427,8 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
             continue
         quantite = round(quantite, 6)
         montant = round(quantite * prix, 2)
-        frais = round(montant * frais_pct / 100, 2)
+        frais = round(montant * (fiscalite.cout_achat_pct(o["ticker"].strip(), aujourd_hui, frais_pct)
+                                 if operation == "Achat" else frais_pct) / 100, 2)
         enveloppe = (o.get("enveloppe") or "CTO").strip().upper()
         if comptes is not None:
             erreur = compta.verifier_ordre(comptes, o["profil"], operation, o["ticker"].strip(),
@@ -519,6 +523,30 @@ def recuperer_rendements(tickers: list[str]) -> dict[str, float]:
         except Exception as e:  # un ticker raté : pas classé aujourd'hui
             print(f"[dividendes] {t} : {e}", file=sys.stderr)
     return res
+
+
+def recuperer_dividendes(tickers: set[str]) -> dict[str, dict[str, float]]:
+    """{ticker: {jour du détachement: dividende par part, dans la devise du cours}} sur un mois : un soir manqué se rattrape."""
+    import yfinance as yf
+
+    try:
+        df = yf.download(sorted(tickers), period="1mo", interval="1d", progress=False, auto_adjust=False, actions=True,
+                         group_by="ticker", threads=True)
+        return {t: {str(j)[:10]: float(v) for j, v in df[t]["Dividends"].dropna().items() if v > 0}
+                for t in tickers if t in df and "Dividends" in df[t]}
+    except Exception as e:  # journaux publics : le type de panne, pas les titres
+        print(f"[dividendes] {type(e).__name__}", file=sys.stderr)
+        return {}
+
+
+def dividendes_nouveaux(par_ticker: dict, prix: list[dict], connus: list[dict], jour: date) -> list[dict]:
+    """Lignes à ajouter à data/dividendes.csv, en euros au change du soir ; ni doublon, ni détachement d'avant 2027."""
+    deja = {(d["date"], d["ticker"]) for d in connus}
+    change = {p["ticker"]: compta._f(p["cours_eur"]) / b for p in prix if (b := compta._f(p["cours_brut"]))}
+    return sorted(({"date": j, "ticker": t, "montant_eur": round(m * change[t], 6)}
+                   for t, d in par_ticker.items() if t in change for j, m in d.items()
+                   if fiscalite.COUTS_REELS_DEPUIS <= j <= jour.isoformat() and (j, t) not in deja),
+                  key=lambda x: (x["date"], x["ticker"]))
 
 
 def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: dict, etat: dict,
@@ -695,7 +723,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         def situation():
             ordres = lire_csv(ORDRES)
             comptes = compta.calculer_comptes(cfg["profils"], lire_csv(VERSEMENTS), lire_csv(EXECUTIONS), jour,
-                                              cfg["part_pea_pct"], cfg["pea_depuis"])
+                                              cfg["part_pea_pct"], cfg["pea_depuis"], lire_csv(DIVIDENDES))
             return ordres, comptes[profil]
 
         ordres, compte = situation()
@@ -799,7 +827,8 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
         cours = {p["ticker"]: compta._f(p["cours_eur"]) for p in lire_csv(PRIX)}
         proposes = [o for o in lire_csv(ORDRES) if o["profil"] == profil and o["statut"] == "propose"]
         compte = compta.calculer_comptes([profil], lire_csv(VERSEMENTS), mixte.avec_passe_du_jumeau(
-            lire_csv(EXECUTIONS), [profil], cfg["mixte_depuis"]), maintenant.date(), cfg["part_pea_pct"], cfg["pea_depuis"])[profil]
+            lire_csv(EXECUTIONS), [profil], cfg["mixte_depuis"]), maintenant.date(), cfg["part_pea_pct"], cfg["pea_depuis"],
+            lire_csv(DIVIDENDES))[profil]
         mode = reveil.mode_effectif(cfg, depense_du_jour(maintenant.date()), maintenant)
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil, "mode": mode, "decision": "avis",
                  "evenements": f"{len(proposes)} ordre(s) de l'algo à examiner", "ordres_acceptes": 0,
@@ -891,14 +920,22 @@ def passage(cfg: dict, sync: bool) -> None:
     mixtes = {p.removesuffix(SUFFIXE_JUMEAU) + mixte.SUFFIXE: s for p, s in doubles.items()
               if cfg["mixte_depuis"] and jour.isoformat() >= cfg["mixte_depuis"]}
     strats.update(doubles | mixtes)
+    bilan = (maintenant.strftime("%H:%M") >= cfg["heure_bilan"]
+             and etat.get("dernier_bilan") != jour.isoformat())
+    if bilan and jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS:  # avant les comptes : le bilan du soir les contient
+        connus = lire_csv(DIVIDENDES)
+        ajouter_csv(DIVIDENDES, CHAMPS_DIVIDENDES, dividendes_nouveaux(
+            recuperer_dividendes({e["ticker"] for e in historiques}), lire_csv(PRIX), connus, jour))
     passe = mixte.avec_passe_du_jumeau(historiques, list(mixtes), cfg["mixte_depuis"])
     comptes = compta.calculer_comptes(cfg["profils"] + list(doubles) + list(mixtes), lire_csv(VERSEMENTS), passe, jour,
-                                     cfg["part_pea_pct"], cfg["pea_depuis"])
+                                     cfg["part_pea_pct"], cfg["pea_depuis"], lire_csv(DIVIDENDES))
     detenus = {t for c in comptes.values() for q in (c, c["pea"]) for t in q["positions"]}
     cibles = {t for s in strats.values() for cle in ("cibles", "socle") if isinstance(s.get(cle), dict)
               for t in s[cle]}
     cibles |= {t for s in strats.values() if isinstance(s.get("univers"), list) for t in s["univers"]}
-    vus = {c["ticker"] for c in lire_candidats()}
+    # un titre vendu reste suivi dix jours : son dernier dividende peut être publié après la vente
+    vus = {c["ticker"] for c in lire_candidats()} | {
+        e["ticker"] for e in historiques if e["date_heure"][:10] >= (jour - timedelta(days=10)).isoformat()}
     tickers = tickers_suivis(ordres, detenus | cibles | vus | {cfg["ticker_reference"]})
     if not tickers:
         print("Aucun ticker à suivre.")
@@ -956,15 +993,13 @@ def passage(cfg: dict, sync: bool) -> None:
     ecrire_csv(COMPTES, CHAMPS_COMPTES, resume)
     ecrire_csv(POSITIONS, CHAMPS_POSITIONS, positions)
 
-    bilan = (maintenant.strftime("%H:%M") >= cfg["heure_bilan"]
-             and etat.get("dernier_bilan") != jour.isoformat())
     if bilan:
         ajouter_csv(HISTO_PRIX, CHAMPS_HISTO, [
             {"date": jour.isoformat(), "ticker": t, "cours_eur": i["cours_eur"]} for t, i in sorted(cours.items())
         ])
         ajouter_csv(HISTO_COMPTES, ["date"] + CHAMPS_COMPTES, [{"date": jour.isoformat(), **r} for r in resume])
         impots = {k: v for c in comptes.values() for k, v in c.get("impots_ordres", {}).items()}
-        notes = compta.noter(historiques + executions, lire_csv(HISTO_PRIX), cfg["ticker_reference"], impots)
+        notes = compta.noter(historiques + executions, lire_csv(HISTO_PRIX), cfg["ticker_reference"], impots, lire_csv(DIVIDENDES))
         ecrire_csv(NOTES, CHAMPS_NOTES, notes)
         BILAN.write_text(compta.bilan_markdown(jour, resume, notes), encoding="utf-8")
         if cfg["profil_candidats"]:
@@ -980,7 +1015,8 @@ def passage(cfg: dict, sync: bool) -> None:
 
     fichiers, message = [], "bot : état"
     if statuts_changes or alertes or bilan:
-        fichiers = [ORDRES, EXECUTIONS, ALERTES, PRIX, COMPTES, POSITIONS, HISTO_PRIX, HISTO_COMPTES, NOTES, BILAN, ACTUS, CANDIDATS, MIXTE]
+        fichiers = [ORDRES, EXECUTIONS, ALERTES, PRIX, COMPTES, POSITIONS, HISTO_PRIX, HISTO_COMPTES, NOTES, BILAN, ACTUS, CANDIDATS, MIXTE,
+                    DIVIDENDES]
         message = f"bot : {len(executions)} ordre(s), {len(alertes)} alerte(s)" + (", bilan" if bilan else "")
     elif time.time() - etat.get("dernier_commit_prix", 0) >= cfg["minutes_entre_commits_prix"] * 60:
         fichiers, message = [PRIX, COMPTES, POSITIONS], "bot : cours"
