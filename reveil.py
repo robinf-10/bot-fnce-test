@@ -33,7 +33,8 @@ MAX_ORDRES = 3
 FRAIS_PCT = 0.5
 JOURS_SANS_RACHAT = 7  # calendaires (5 jours ouvrés) : pas de vente le matin et rachat le soir
 MODES = ("complet", "econome", "arret")
-DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Investis ta "
+DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Tous les comptes partent vides ; "
+             "si ton carnet parle de positions que tu n'as plus, c'était l'essai de décembre. Investis ta "
              "liquidité selon ta doctrine (ou garde-la, si ta doctrine le justifie).")
 VERSEMENT = "Versement"
 # Lecture de pages limitée à ces sites : une page piégée ne peut pas faire sortir les données ailleurs

@@ -60,6 +60,7 @@ REFLEXIONS = DATA / "reflexions.jsonl"  # le journal de réflexion : une ligne J
 MIXTE = DATA / "mixte.csv"  # chaque avis de l'agent sur un ordre de l'algo
 DIVIDENDES = DATA / "dividendes.csv"  # par part, au jour du détachement ; compta.py les verse à qui détenait le titre
 CANDIDATS = DATA / "candidats.json"  # petites valeurs avec une annonce officielle datée
+ESSAI = DATA / "essai"  # les comptes d'avant le départ officiel
 CARNETS = DATA / "carnets"  # un carnet par agent : ce qu'il veut retrouver au réveil suivant
 AGENTS = DONNEES / "agents"
 LOGS = DONNEES / "logs"
@@ -119,7 +120,8 @@ CONFIG_DEFAUT = {
     "reveils_budget_reveil_usd": 0.75,
     "reveils_econome_semaine": "08:00-19:00",
     "mesure_depuis": "2026-12-21",  # départ de la mesure agents contre jumeaux (guide/criteres-septembre.md)
-    "heure_demarrage": "19:00",  # ce jour-là, chaque agent est réveillé une fois pour investir sa liquidité  # du lundi au vendredi : économe ; soir et week-end : complet
+    "heure_demarrage": "19:00",  # ce jour-là, chaque agent est réveillé une fois pour investir sa liquidité
+    "depart_officiel": "",  # ce jour-là, tous les comptes repartent vides avec la même somme ; l'essai d'avant est archivé
     "profil_candidats": "",  # le profil qui peut acheter les petites valeurs trouvées le soir ; vide : pas de recherche
     "mixte_depuis": "",  # départ du mixte (l'algo propose, l'agent confirme ou freine) ; vide : pas de mixte
     "pea_depuis": "2027-01-01",  # les versements datés de ce jour ou après vont en partie au PEA
@@ -706,7 +708,8 @@ def file_du_jour(etat: dict, maintenant: datetime, cfg: dict, agents: list[str],
             if n := sum(not reveil.a_reporter(x) for x in e):
                 print(f"[reveil] {profil} : {n} événement(s) d'hier abandonné(s), quota atteint")
         etat["file_reveils"], etat["file_jour"] = reportes, jour
-    file, depart = etat["file_reveils"], cfg.get("mesure_depuis") or ""
+    file = etat["file_reveils"]
+    depart = max((d for d in (cfg.get("mesure_depuis"), cfg.get("depart_officiel")) if d and d <= jour), default="")
     if (depart and not etat.get("demarrage_fait")
             and (jour > depart or jour == depart and maintenant.strftime("%H:%M") >= cfg["heure_demarrage"])):
         for profil in sorted(agents):
@@ -1034,16 +1037,42 @@ def relever_marche(deja: set[str], etat: dict, maintenant: datetime, cfg: dict, 
         } for t, i in sorted(cours.items())])
 
 
+def depart_officiel(etat: dict, cfg: dict, jour: date) -> list[Path]:
+    """Une seule fois, au premier passage du jour dit : les journaux de l'essai sont copiés dans data/essai/ puis vidés, et tout
+    l'argent versé jusque-là est daté du départ. Les comptes, toujours recalculés, repartent vides, avec la même somme pour tous."""
+    depart = cfg.get("depart_officiel")
+    if not depart or jour.isoformat() < depart or etat.get("depart_officiel") == depart:
+        return []
+    ESSAI.mkdir(exist_ok=True)
+    journaux = [f for f in (EXECUTIONS, ORDRES, HISTO_COMPTES, NOTES, REVEILS, REFLEXIONS, MIXTE, DIVIDENDES) if f.exists()]
+    versements = lire_csv(VERSEMENTS)
+    for f in [VERSEMENTS, *journaux]:
+        if not (ESSAI / f.name).exists():  # un départ coupé en route reprend sans écraser l'archive
+            (ESSAI / f.name).write_bytes(f.read_bytes())
+    for f in journaux:
+        lignes = f.read_text(encoding="utf-8").splitlines(keepends=True)
+        f.write_text("".join(lignes[:1]) if f.suffix == ".csv" else "", encoding="utf-8")  # l'en-tête reste
+    ecrire_csv(VERSEMENTS, list(versements[0]), [{**v, "date": max(v["date"], depart)} for v in versements])
+    for cle in ("strategies_faites", "file_reveils", "mixte_en_attente", "demarrage_fait"):
+        etat.pop(cle, None)
+    etat.update(depart_officiel=depart, versement_annonce=depart)  # le réveil de départ annonce déjà l'argent
+    ecrire_etat(etat)
+    print("[départ] nouveaux comptes, essai archivé")
+    return [VERSEMENTS, ESSAI, *journaux]
+
+
 def passage(cfg: dict, sync: bool) -> None:
     maintenant = datetime.now().astimezone()
     if sync:
         git_pull()
     etat = lire_etat()  # après le pull : l'état versionné est celui du dernier passage, où qu'il ait tourné
     etat_avant = json.dumps(etat, sort_keys=True)
+    jour = maintenant.date()
+    if (neufs := depart_officiel(etat, cfg, jour)) and sync:
+        git_push([*neufs, ETAT], "départ officiel : nouveaux comptes, essai archivé")
 
     ordres = lire_csv(ORDRES)
     statuts_avant = [o.get("statut") for o in ordres]
-    jour = maintenant.date()
     historiques = lire_csv(EXECUTIONS)
     strats = lire_strategies()
     doubles = jumeaux(strats, cfg["profils"], jour, cfg.get("mesure_depuis", ""))

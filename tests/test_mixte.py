@@ -98,7 +98,7 @@ class TestCircuit(unittest.TestCase):
         def cours(tickers, devises):
             px = {"VTV": 200.0, "KO": 50.0 + (self.quand.date() - date(2026, 12, 21)).days, "DCAM.PA": 6.0}
             return {t: {"cours_eur": px[t], "devise": "EUR", "cours_brut": px[t], "cloture_veille_eur": px[t],
-                        "jour": self.quand.date().isoformat()} for t in tickers}
+                        "jour": self.quand.date().isoformat(), "jour_veille": ""} for t in tickers}
 
         self.patchs = [mock.patch.multiple(bot, DATA=d, DONNEES=self.tmp, CONFIG=self.tmp / "config.json",
                                            STRATEGIES=self.tmp / "strategies.json", AGENTS=self.tmp / "agents",
@@ -139,6 +139,34 @@ class TestCircuit(unittest.TestCase):
         self.assertEqual(self.compte(M), self.compte(J))
         self.assertGreater(len(bot.lire_csv(bot.MIXTE)), 0)
         self.assertEqual({a["profil"] for a in bot.lire_csv(bot.MIXTE)}, {M})
+
+    def test_depart_officiel(self):
+        """L'essai de décembre est archivé ; le jour dit, l'agent, l'algo et le mixte partent vides, avec la même somme."""
+        c = json.loads(bot.CONFIG.read_text()) | {"depart_officiel": "2027-01-04", "mixte_depuis": "2027-01-04", "heure_demarrage": "09:30",
+                                                  "heure_bilan": "21:30"}
+        bot.CONFIG.write_text(json.dumps(c))
+        with mock.patch.object(bot, "ecrire_actus", lambda *a: None):
+            self.jouer(date(2026, 12, 21), 3, lambda p: [])
+            essai = bot.EXECUTIONS.read_bytes()
+            self.assertTrue(bot.lire_csv(bot.EXECUTIONS))
+            self.assertTrue(bot.lire_csv(bot.HISTO_COMPTES))
+            self.quand = datetime(2027, 1, 4, 0, 5, tzinfo=PARIS)
+            bot.passage(bot.lire_config(), False)
+            self.assertEqual({(r["profil"], r["verse_eur"], r["positions_eur"]) for r in bot.lire_csv(bot.COMPTES)},
+                             {("2 Value", "900.0", "0.0"), (J, "900.0", "0.0"), (M, "900.0", "0.0")})
+            self.assertEqual(bot.lire_etat()["file_reveils"], {})  # la nuit, personne n'est réveillé
+            self.quand = datetime(2027, 1, 4, 9, 40, tzinfo=PARIS)
+            bot.passage(bot.lire_config(), False)
+            file = bot.lire_etat()["file_reveils"] | dict(bot.A_REVEILLER)
+            self.assertEqual(file["2 Value"], [bot.DEMARRAGE])
+            self.assertIn(M, file)
+            bot.A_REVEILLER.clear()
+            self.jouer(date(2027, 1, 4), 3, lambda p: [avis(o["id"], "confirme", date_fait="2027-01-04") for o in p])
+        self.assertEqual((bot.ESSAI / "executions.csv").read_bytes(), essai)
+        self.assertEqual(min(e["date_heure"][:10] for e in bot.lire_csv(bot.EXECUTIONS)), "2027-01-04")
+        self.assertEqual({r["date"] for r in bot.lire_csv(bot.HISTO_COMPTES)} & {"2026-12-21", "2026-12-23"}, set())
+        self.assertEqual(self.compte(M), self.compte(J))
+        self.assertGreater(float(self.compte(J)["positions_eur"]), 800)
 
     def test_agent_muet_les_ordres_passent(self):
         self.jouer(date(2027, 1, 4), 2, lambda p: [])
