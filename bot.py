@@ -24,6 +24,7 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from textwrap import shorten
 from zoneinfo import ZoneInfo
 
 import compta
@@ -749,7 +750,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 vendus = reveil.ventes_recentes(lire_csv(EXECUTIONS), profil, jour)
                 acceptes, refus = reveil.valider(reponse, profil, compte, ordres, cours, autorises,
                                                  set(TYPES), jour, maintenant, vendus, enquete)
-                note = " ".join(str(reponse.get("carnet", "")).split())[:400]
+                note = shorten(str(reponse.get("carnet", "")), 400, placeholder=" …")
                 if note:
                     CARNETS.mkdir(exist_ok=True)
                     lignes = carnet(profil).read_text(encoding="utf-8").splitlines() if carnet(profil).exists() else []
@@ -759,8 +760,8 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                     ecrire_csv(ORDRES, CHAMPS_ORDRES, ordres + acceptes)
                 ligne.update(decision=reponse.get("decision", ""), ordres_acceptes=len(acceptes),
                              ordres_refuses=" | ".join(en_plus + refus)[:500],
-                             explication=" ".join(str(reponse.get("explication", "")).split())[:500],
-                             lecon=" ".join(str(reponse.get("lecon", "")).split())[:300],
+                             explication=shorten(str(reponse.get("explication", "")), 1500, placeholder=" …"),
+                             lecon=shorten(str(reponse.get("lecon", "")), 300, placeholder=" …"),
                              previsions=json.dumps(reveil.previsions(reponse, acceptes), ensure_ascii=False))
             ligne["duree_s"] = round(time.time() - debut)
             ajouter_csv(REVEILS, CHAMPS_REVEILS, [ligne])

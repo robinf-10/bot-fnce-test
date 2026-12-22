@@ -22,6 +22,7 @@ import tempfile
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from textwrap import shorten
 
 import compta
 import fiscalite
@@ -393,7 +394,7 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
             "quantite": q if typ.startswith("VENTE") or typ == "STOP_LOSS" or not m else "",
             "montant_eur": m if typ.startswith("ACHAT") and m else "",
             "seuil_eur": s if not typ.endswith("_MARCHE") else "", "expire_le": expire, "statut": "ouvert",
-            "raison": "réveil : " + " ".join(str(o.get("raison", "")).split())[:200], "enveloppe": env,
+            "raison": "réveil : " + shorten(str(o.get("raison", "")), 200, placeholder=" …"), "enveloppe": env,
         })
     return acceptes, refus
 

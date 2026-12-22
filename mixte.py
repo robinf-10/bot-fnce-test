@@ -11,6 +11,7 @@ Chaque avis est gardé dans data/mixte.csv, avec le cours du moment, pour être 
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from textwrap import shorten
 
 SUFFIXE = " (mixte)"
 JUMEAU = " (jumeau)"
@@ -151,10 +152,10 @@ def appliquer(reponse: dict | None, profil: str, ordres: list[dict], cours: dict
                             "statut": "freine", "raison": f"agent : {choix}, {a['motif']}"})
             o[cle] = garde
         o["statut"] = "ouvert" if part else "bloque"
-        propre = {k: " ".join(str((a or {}).get(k) or "").split())[:300] for k in ("fait", "date_fait", "source")}
+        propre = {k: shorten(str((a or {}).get(k) or ""), 300, placeholder=" …") for k in ("fait", "date_fait", "source")}
         journal.append({"date_heure": maintenant.isoformat(timespec="seconds"), "ordre_id": o["id"], "profil": profil,
                         "operation": _sens(o), "ticker": o["ticker"], "montant_eur": round(total, 2),
                         "cours_eur": cours.get(o["ticker"], ""), "avis": choix, "part_gardee_pct": round(part, 1),
                         "motif": (a or {}).get("motif", ""), **propre, "jusqu_au": jusqu_au,
-                        "explication": " ".join(note.split())[:300]})
+                        "explication": shorten(note, 300, placeholder=" …")})
     return journal, freines
