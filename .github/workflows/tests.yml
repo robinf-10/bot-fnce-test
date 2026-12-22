@@ -5,6 +5,8 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-latest
+    env:
+      TZ: Europe/Paris  # comme le bot
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
