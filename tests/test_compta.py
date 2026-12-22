@@ -75,11 +75,30 @@ class TestPocheEtImpots(unittest.TestCase):
 
     def test_ordre_pea_du_bot(self):
         c = compta.calculer_comptes(["1 Passif"], self.V, [], date(2027, 1, 4), {"1 Passif": 40}, "2027-01-01")
-        o = bot.ordre_pea_du_bot("1 Passif", c["1 Passif"], date(2027, 1, 4), dict(bot.CONFIG_DEFAUT))
+        o = bot.ordres_pea_du_bot("1 Passif", {"cibles": {"DCAM.PA": 0.6, "NVDA": 0.4}}, c["1 Passif"], {}, date(2027, 1, 4),
+                                  dict(bot.CONFIG_DEFAUT))
         self.assertEqual((o[0]["enveloppe"], o[0]["ticker"], o[0]["montant_eur"]), ("PEA", "DCAM.PA", 199.0))
 
 
 class TestAppliquer(unittest.TestCase):
+    def test_passif_garde_ses_trois_etf_en_pea(self):
+        jour, prix = date(2027, 1, 4), {"DCAM.PA": 6.1, "PSP5.PA": 53.2, "PAEEM.PA": 31.7}
+        strat = {"cibles": {"DCAM.PA": 0.6, "PSP5.PA": 0.25, "PAEEM.PA": 0.15}, "rythme": "immediat"}
+        v = [{"date": "2026-12-18", "montant_eur": "400"}, {"date": "2027-01-01", "montant_eur": "500"}]
+        cto = [ex(ticker=t, q=str(400 * w / prix[t]), cours=str(prix[t]), montant=str(396 * w), frais=str(4 * w))
+               for t, w in strat["cibles"].items()]
+        c = compta.calculer_comptes(["1 Passif"], v, cto, jour, {"1 Passif": 100}, "2027-01-01")
+        etat, cours = {}, {t: {"cours_eur": p} for t, p in prix.items()}
+        ordres = bot.ordres_des_bots({"1 Passif": strat}, c, cours, jour, dict(bot.CONFIG_DEFAUT), etat)
+        self.assertEqual({o["ticker"] for o in ordres}, set(prix))
+        self.assertEqual(len({o["id"] for o in ordres}), 3)
+        bot.traiter_ordres(ordres, cours, 0.5, datetime(2027, 1, 4, 15), c)
+        self.assertEqual({(o["statut"], o["enveloppe"]) for o in ordres}, {("execute", "PEA")})
+        pea = c["1 Passif"]["pea"]
+        self.assertTrue(0 <= pea["liquidite"] < 1)
+        for t, w in strat["cibles"].items():
+            self.assertAlmostEqual(pea["positions"][t]["quantite"] * prix[t] / 497.5, w, places=2)
+
     def test_vente_totale_retire_la_ligne(self):
         c = compta.calculer_comptes(["1 Passif"], VERSEMENTS, [ex()], date(2026, 12, 31))
         compta.appliquer(c, ex(op="Vente", q="0.5", montant="300", frais="1.5"))

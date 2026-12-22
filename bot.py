@@ -565,8 +565,8 @@ def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: d
                 print(f"[strategie] {profil} : {erreur}", file=sys.stderr)
             faits.add(profil)
             continue
-        reequilibrer = False
-        if strategies.a_besoin_d_historique(strat):
+        reequilibrer, fixe = False, not strategies.a_besoin_d_historique(strat)
+        if not fixe:
             strat, reequilibrer = strategies.cibles_du_jour(strat, comptes[profil], jour, historique,
                                                             rendements=rendements)
             if strat is None:
@@ -579,14 +579,17 @@ def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: d
             executions, profil, strategies.debut_periode(jour, strat.get("mois_entre_classements", 1)))
         nouveaux += strategies.ordres_du_jour(profil, strat, comptes[profil], prix, jour,
                                               cfg["frais_pct"], cfg["min_ordre_eur"], reequilibrer, bloques)
-        nouveaux += ordre_pea_du_bot(profil, comptes[profil], jour, cfg)
+        nouveaux += ordres_pea_du_bot(profil, strat if fixe else {}, comptes[profil], prix, jour, cfg)
         faits.add(profil)
     etat["strategies_faites"] = {jour.isoformat(): sorted(faits)}
     return nouveaux
 
 
-def ordre_pea_du_bot(profil: str, compte: dict, jour: date, cfg: dict) -> list[dict]:
-    """La poche PEA d'un bot (et d'un jumeau) va entièrement dans l'ETF de la Référence."""
+def ordres_pea_du_bot(profil: str, strat: dict, compte: dict, prix: dict, jour: date, cfg: dict) -> list[dict]:
+    """La poche PEA suit la règle du profil si toutes ses cibles y ont droit (Passif) ; sinon, l'ETF de la Référence."""
+    if strat.get("cibles") and all(fiscalite.eligible_pea(t) for t in strat["cibles"]):
+        ordres = strategies.ordres_du_jour(profil, strat, compte["pea"], prix, jour, cfg["frais_pct"], cfg["min_ordre_eur"])
+        return [{**o, "id": o["id"].replace("-auto", "-pea"), "enveloppe": "PEA"} for o in ordres]
     liquide = (compte.get("pea") or {}).get("liquidite", 0.0)
     montant = int(liquide / (1 + cfg["frais_pct"] / 100) * 100) / 100  # arrondi vers le bas : frais compris
     if montant < cfg["min_ordre_eur"]:
