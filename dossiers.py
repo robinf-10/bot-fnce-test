@@ -20,6 +20,7 @@ POSTES = {
     "investissements": ("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"),
     "fonds_propres": ("StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"),
     "dette_longue": ("LongTermDebtNoncurrent", "LongTermDebt"),
+    "actions": ("WeightedAverageNumberOfDilutedSharesOutstanding", "WeightedAverageNumberOfSharesOutstandingBasic"),
 }
 HORIZON = 63  # séances de bourse : 3 mois
 
@@ -39,7 +40,7 @@ def comptes_annuels(faits: dict, au: date | None = None, n: int = 5) -> list[dic
     for poste, noms in POSTES.items():
         for nom in noms:
             vus: dict[str, tuple] = {}
-            for x in ((gaap.get(nom) or {}).get("units") or {}).get("USD", []):
+            for x in ((gaap.get(nom) or {}).get("units") or {}).get("shares" if poste == "actions" else "USD", []):
                 if x.get("form") not in FORMES_ANNUELLES or (au and x["filed"] > au.isoformat()):
                     continue
                 if x.get("start") and not 340 <= (date.fromisoformat(x["end"]) - date.fromisoformat(x["start"])).days <= 380:
@@ -73,6 +74,10 @@ def section_comptes(faits: dict | None, au: date | None = None) -> list[str]:
         libre = nb((a["flux"] - a["investissements"]) / 1e9, "{:.2f}") if {"flux", "investissements"} <= set(a) else "—"
         l.append(f"| {a['fin']} | {a['depot']} | {md(a, 'ventes')} | {md(a, 'exploitation')} | {md(a, 'benefice')} | {libre} | "
                  f"{md(a, 'fonds_propres')} | {md(a, 'dette_longue')} |")
+    n = [a.get("actions") for a in ans[-2:]]
+    if len(n) == 2 and all(n):  # deux exercices du même rapport annuel : une division d'actions y est déjà corrigée
+        l += ["", f"- Nombre d'actions en un an : {pct(n[1] / n[0] - 1)} (en baisse : la société rachète ses actions, chacune pèse plus ; "
+              "en hausse : elle en crée, chacune pèse moins)"]
     return l + [""]
 
 
@@ -145,7 +150,8 @@ def ligne_valorisation(info: dict) -> list[str]:
     if info.get("quoteType") != "EQUITY":
         return []
     return [f"- PER passé : {nb(info.get('trailingPE'))} ; PER attendu : {nb(info.get('forwardPE'))} ; prix / actif net : "
-            f"{nb(info.get('priceToBook'))} ; capitalisation : {nb((info.get('marketCap') or 0) / 1e9)} Md {info.get('currency', '')}",
+            f"{nb(info.get('priceToBook'))} ; capitalisation : {nb((info.get('marketCap') or 0) / 1e9)} Md {info.get('currency', '')} ; "
+            f"actions en circulation : {nb((info.get('impliedSharesOutstanding') or info.get('sharesOutstanding') or 0) / 1e6, '{:.0f}')} M",
             f"- Dividende : {nb(div, '{:.2f}')} % ; part des bénéfices distribuée : {pct(info.get('payoutRatio'))} ; "
             f"dette / fonds propres : {nb(info.get('debtToEquity'))} % ; marge nette : {pct(info.get('profitMargins'))} ; "
             f"croissance des ventes : {pct(info.get('revenueGrowth'))} ; des bénéfices : {pct(info.get('earningsGrowth'))}"]

@@ -20,6 +20,10 @@ FAITS = {"facts": {"us-gaap": {
         fait("2024-12-31", 25e9, "2025-02-01", "2024-10-01"),  # un trimestre
         fait("2025-12-31", 110e9, "2026-02-01", "2025-01-01"),
         fait("2026-06-30", 55e9, "2026-08-01", "2025-07-01", "10-Q")]}},
+    "WeightedAverageNumberOfDilutedSharesOutstanding": {"units": {"shares": [
+        fait("2024-12-31", 100e6, "2025-02-01", "2024-01-01"),
+        fait("2024-12-31", 1000e6, "2026-02-01", "2024-01-01"),  # recompté après une division par 10
+        fait("2025-12-31", 950e6, "2026-02-01", "2025-01-01")]}},
     "StockholdersEquity": {"units": {"USD": [fait("2025-12-31", 40e9, "2026-02-01"), fait("2025-09-30", 1, "2026-02-01")]}}}}}
 
 
@@ -29,6 +33,10 @@ class TestComptes(unittest.TestCase):
         self.assertEqual([(x["fin"], x["depot"], x["ventes"]) for x in a], [
             ("2023-12-31", "2024-02-01", 80e9), ("2024-12-31", "2025-02-01", 98e9), ("2025-12-31", "2026-02-01", 110e9)])
         self.assertEqual(a[-1]["fonds_propres"], 40e9)
+
+    def test_nombre_d_actions_apres_une_division(self):
+        self.assertIn("Nombre d'actions en un an : -5.0 %", "\n".join(dossiers.section_comptes(FAITS)))
+        self.assertNotIn("Nombre d'actions", "\n".join(dossiers.section_comptes(FAITS, au=date(2025, 6, 1))))
 
     def test_rien_de_futur(self):
         a = dossiers.comptes_annuels(FAITS, au=date(2025, 6, 1))
