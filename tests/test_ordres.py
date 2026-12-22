@@ -1,6 +1,6 @@
 import sys
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -103,6 +103,12 @@ class TestAlertes(unittest.TestCase):
         deja = set()
         self.assertEqual(len(bot.detecter_alertes(cours, 5, deja, MAINTENANT)), 1)
         self.assertEqual(bot.detecter_alertes(cours, 5, deja, MAINTENANT), [])
+
+    def test_pas_de_nouvelle_alerte_apres_minuit_pour_la_meme_seance(self):
+        cours = {"MU": {"cours_eur": 94, "cloture_veille_eur": 100, "jour": MAINTENANT.date().isoformat()}}
+        deja = set()
+        self.assertEqual(len(bot.detecter_alertes(cours, 5, deja, MAINTENANT)), 1)
+        self.assertEqual(bot.detecter_alertes(cours, 5, deja, MAINTENANT + timedelta(hours=10)), [])
 
     def test_pas_d_alerte_sous_le_seuil(self):
         cours = {"BTC-EUR": {"cours_eur": 97, "cloture_veille_eur": 100}}

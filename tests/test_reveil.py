@@ -31,7 +31,7 @@ def ordre_rep(**kw):
 class TestChoisir(unittest.TestCase):
     def test_routage(self):
         comptes = {"2 Value": compte(AAPL=1), "1 Passif": compte(AAPL=1), "9 Tech & IA": compte()}
-        ordres = [{"profil": "9 Tech & IA", "ticker": "AAPL", "statut": "ouvert"}]
+        ordres = [{"id": "o1", "type": "ACHAT_LIMITE", "profil": "9 Tech & IA", "ticker": "AAPL", "statut": "ouvert"}]
         alertes = [{"ticker": "AAPL", "message": "AAPL en baisse de 6 %", "cours_eur": 170},
                    {"ticker": "ETH-EUR", "message": "ETH en hausse", "cours_eur": 1}]
         execs = [{"profil": "1 Passif", "ordre_id": "x", "operation": "Achat", "quantite": 1, "ticker": "DCAM.PA",
@@ -39,6 +39,14 @@ class TestChoisir(unittest.TestCase):
         evts, orphelines = reveil.choisir(execs, alertes, ordres, comptes, {"1 Passif"})
         self.assertEqual(sorted(evts), ["2 Value", "9 Tech & IA"])  # Passif est piloté par le bot
         self.assertEqual(orphelines, ["ETH en hausse"])
+
+    def test_son_propre_ordre_au_marche_ne_le_reveille_pas(self):
+        def evts(ident, typ):
+            e = {"profil": "2 Value", "ordre_id": ident, "operation": "Achat", "quantite": 1, "ticker": "AAPL", "cours_eur": 6}
+            return reveil.choisir([e], [], [{"id": ident, "type": typ, "profil": "2 Value", "ticker": "AAPL"}], {}, set())[0]
+        self.assertEqual(evts("202612211533-2value-r1", "ACHAT_MARCHE"), {})
+        self.assertIn("2 Value", evts("202612211533-2value-r1", "ACHAT_LIMITE"))  # un seuil touché est une nouvelle
+        self.assertIn("2 Value", evts("20261221-2value-stop-AAPL", "VENTE_MARCHE"))  # un stop du bot aussi
 
 
 class TestQuotas(unittest.TestCase):
@@ -71,6 +79,14 @@ class TestAppel(unittest.TestCase):
         cmd = run.call_args.args[0]
         self.assertEqual(cmd[cmd.index("--model") + 1], "claude-sonnet-5-6")
         self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+
+    def test_enquete_lue_dans_la_trace_du_serveur(self):
+        def faux_run(cmd, **kw):
+            env = json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]["bourse"]["env"]
+            Path(env["BOT_ENQUETE"]).write_text("AAPL\nVTV\n")
+            return mock.Mock(returncode=0, stdout='{"result": "{}"}')
+        with mock.patch("reveil.subprocess.run", side_effect=faux_run):
+            self.assertEqual(reveil.appeler_claude("p", ["ACHAT_MARCHE"], "m", outils=RACINE)["enquete"], ["AAPL", "VTV"])
 
 
 class TestValider(unittest.TestCase):
@@ -136,6 +152,14 @@ class TestModesEtRachat(unittest.TestCase):
         self.assertIn("vendu il y a moins", refus[0])
         self.assertEqual(reveil.ventes_recentes(ex, "2 Value", date(2027, 1, 5)), set())
 
+    def test_achat_sans_enquete_refuse(self):
+        rep = {"decision": "ordres", "ordres": [ordre_rep()]}
+        args = (rep, "2 Value", compte(), [], {"AAPL": 190}, ["AAPL"], TYPES, date(2026, 12, 21), MAINTENANT)
+        self.assertIn("sans enquête", reveil.valider(*args, enquete=set())[1][0])
+        self.assertEqual(len(reveil.valider(*args, enquete={"AAPL"})[0]), 1)
+        vente = {"decision": "ordres", "ordres": [ordre_rep(type="VENTE_MARCHE", quantite=1, montant_eur=None, seuil_eur=None)]}
+        self.assertEqual(reveil.valider(vente, "2 Value", compte(AAPL=1), *args[3:], enquete=set())[1], [])
+
     def test_outils_sans_terminal(self):
         o = reveil.options_outils(RACINE)
         self.assertEqual(o[o.index("--tools") + 1], "WebSearch,WebFetch,Agent")
@@ -155,7 +179,7 @@ class TestReveilComplet(unittest.TestCase):
         (d / "prix.csv").write_text("ticker,cours_eur\nAAPL,190\n")
         (d / "ordres.csv").write_text(",".join(bot.CHAMPS_ORDRES) + "\n")
         noms = {k: getattr(bot, k) for k in ("ORDRES", "EXECUTIONS", "PRIX", "VERSEMENTS", "COMPTES", "NOTES",
-                                            "REVEILS", "ACTUS", "VERROU_ORDRES", "VERROU_REVEIL", "CARNETS")}
+                                            "REVEILS", "REFLEXIONS", "CANDIDATS", "ACTUS", "VERROU_ORDRES", "VERROU_REVEIL", "CARNETS")}
         self.patch = mock.patch.multiple(bot, AGENTS=self.tmp / "agents",
                                          **{k: d / v.name for k, v in noms.items()})
         self.patch.start()
@@ -174,11 +198,12 @@ class TestReveilComplet(unittest.TestCase):
 
         def faux_claude(prompt, types, modele, **kw):
             if kw["systeme"] == reveil.SYSTEME_CRITIQUE:
-                return {"structured_output": {"objections": [], "non_verifie": ""}}
+                return {"structured_output": {"objections": [], "non_verifie": ""}, "enquete": ["NVDA"]}
             vu["prompt"], vu["kw"] = prompt, kw
             rep = {"decision": "ordres", "explication": "repli", "lecon": "patience", "carnet": "résultats le 27/01",
+                   "reflexion": {"declencheur": "baisse de 6 %"},
                    "ordres": [ordre_rep(), ordre_rep(ticker="NVDA")]}
-            return {"structured_output": rep, "usage": {"input_tokens": 10, "cache_creation_input_tokens": 3000,
+            return {"structured_output": rep, "enquete": ["AAPL"], "usage": {"input_tokens": 10, "cache_creation_input_tokens": 3000,
                                                         "output_tokens": 200}, "total_cost_usd": 0.02}
 
         cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_econome_semaine="")
@@ -193,6 +218,9 @@ class TestReveilComplet(unittest.TestCase):
         self.assertEqual(journal[0]["tokens_entree"], "6020")  # NVDA refusé : décision + correction
         self.assertIn("NVDA", json.loads(journal[0]["relecture"])["refus"][0])
         self.assertEqual(journal[0]["mode"], "complet")
+        r = json.loads((self.tmp / "data" / "reflexions.jsonl").read_text().splitlines()[0])
+        self.assertEqual((r["reflexion"]["declencheur"], r["enquete"]), ("baisse de 6 %", ["AAPL"]))  # sans celle du relecteur
+        self.assertEqual([o["ticker"] for o in r["ordres"]], ["AAPL"])
         self.assertEqual(vu["kw"]["outils"], bot.RACINE)  # mode complet : outils donnés
         self.assertEqual(vu["kw"]["effort"], "high")
         self.assertIn("résultats le 27/01", bot.carnet("2 Value").read_text())

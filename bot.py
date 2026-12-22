@@ -27,6 +27,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import compta
+import mixte
 import reveil
 import strategies
 
@@ -51,6 +52,9 @@ NOTES = DATA / "notes.csv"
 BILAN = DATA / "bilan.md"
 ACTUS = DATA / "actus"
 REVEILS = DATA / "reveils.csv"
+REFLEXIONS = DATA / "reflexions.jsonl"  # le journal de réflexion : une ligne JSON par réveil
+MIXTE = DATA / "mixte.csv"  # chaque avis de l'agent sur un ordre de l'algo
+CANDIDATS = DATA / "candidats.json"  # petites valeurs avec une annonce officielle datée
 CARNETS = DATA / "carnets"  # un carnet par agent : ce qu'il veut retrouver au réveil suivant
 AGENTS = DONNEES / "agents"
 LOGS = DONNEES / "logs"
@@ -110,6 +114,8 @@ CONFIG_DEFAUT = {
     "reveils_econome_semaine": "08:00-19:00",
     "mesure_depuis": "2026-12-21",  # départ de la mesure agents contre jumeaux (guide/criteres-septembre.md)
     "heure_demarrage": "19:00",  # ce jour-là, chaque agent est réveillé une fois pour investir sa liquidité  # du lundi au vendredi : économe ; soir et week-end : complet
+    "profil_candidats": "",  # le profil qui peut acheter les petites valeurs trouvées le soir ; vide : pas de recherche
+    "mixte_depuis": "",  # départ du mixte (l'algo propose, l'agent confirme ou freine) ; vide : pas de mixte
     "pea_depuis": "2027-01-01",  # les versements datés de ce jour ou après vont en partie au PEA
     "part_pea_pct": {},  # {profil: % de chaque versement au PEA} ; un jumeau suit son agent
     "profils": [],
@@ -168,7 +174,7 @@ def lire_strategies() -> dict[str, dict]:
     return {p: s for p, s in tout.items() if not p.startswith("_")}
 
 
-SUFFIXE_JUMEAU = " (jumeau)"
+SUFFIXE_JUMEAU = mixte.JUMEAU
 
 
 def jumeaux(strats: dict, profils: list[str], jour: date | None = None, depuis: str = "") -> dict[str, dict]:
@@ -338,7 +344,7 @@ def ecrire_actus(tickers: list[str], maintenant: datetime) -> None:
         try:
             tk = yf.Ticker(t)
             texte = formater_actus(t, tk.news or [], maintenant) or ""
-            extra = veille.section_bourse(tk, maintenant) + (
+            extra = veille.section_dossier(tk) + veille.section_bourse(tk, maintenant) + (
                 veille.section_sec(t, ciks, maintenant) if veille.est_action_us(t) else [])
         except Exception as e:
             print(f"[actus] un ticker en échec : {type(e).__name__}", file=sys.stderr)  # journaux publics
@@ -437,7 +443,10 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
 
 def detecter_alertes(cours: dict[str, dict], seuil_pct: float, deja: set[str],
                      maintenant: datetime) -> list[dict]:
-    """Une alerte par ticker et par jour quand la variation du jour dépasse le seuil."""
+    """Une alerte par ticker et par séance quand la variation du jour dépasse le seuil.
+
+    La clé est le jour du cours, pas celui de l'horloge : après minuit, la séance américaine de la veille
+    n'est pas un nouveau mouvement."""
     alertes = []
     jour = maintenant.date().isoformat()
     for t, info in cours.items():
@@ -446,7 +455,7 @@ def detecter_alertes(cours: dict[str, dict], seuil_pct: float, deja: set[str],
             continue
         var = (info["cours_eur"] / veille - 1) * 100
         info["variation_pct"] = round(var, 2)
-        cle = f"{jour}|{t}"
+        cle = f"{info.get('jour') or jour}|{t}"
         if abs(var) >= seuil_pct and cle not in deja:
             deja.add(cle)
             sens = "hausse" if var > 0 else "baisse"
@@ -596,19 +605,64 @@ def lancer_reveil(file: dict, journal: dict, maintenant: datetime, cfg: dict) ->
     print(f"[reveil] {profil} réveillé : {len(evenements)} événement(s)")
 
 
-def univers_du_profil(profil: str) -> list[str]:
-    """Titres de la doctrine du profil (son écurie dans ecuries.json) : l'agent peut les acheter."""
+def univers_du_profil(profil: str, cfg: dict) -> list[str]:
+    """Titres de la doctrine du profil (son écurie dans ecuries.json, et les candidats du soir) : l'agent peut les acheter."""
     import outils_mcp
 
+    en_plus = {c["ticker"] for c in lire_candidats()} if profil == cfg["profil_candidats"] else set()
     try:
-        return sorted(set(outils_mcp._tickers_json(json.loads((DONNEES / "ecuries.json").read_text("utf-8"))
-                                                   .get(profil, {}))))
+        return sorted(en_plus | set(outils_mcp._tickers_json(json.loads((DONNEES / "ecuries.json").read_text("utf-8"))
+                                                             .get(profil, {}))))
     except (OSError, ValueError, AttributeError):
+        return sorted(en_plus)
+
+
+def lire_candidats() -> list[dict]:
+    try:
+        return json.loads(CANDIDATS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return []
+
+
+def chercher_candidats(maintenant: datetime, etat: dict, cfg: dict) -> set[str]:
+    """Le soir : ajoute les nouveaux candidats, oublie ceux de plus de 5 jours, et réveille leur profil s'il y a du neuf."""
+    import veille
+
+    limite = (maintenant.date() - timedelta(days=5)).isoformat()
+    gardes = [c for c in lire_candidats() if c["vu_le"] >= limite]
+    try:
+        trouves = veille.candidats(veille.petites_valeurs_en_hausse(), veille.carte_cik(), maintenant)
+    except Exception as e:
+        print(f"[candidats] recherche en échec : {type(e).__name__}", file=sys.stderr)  # journaux publics
+        trouves = []
+    neufs = [c for c in trouves if c["ticker"] not in {g["ticker"] for g in gardes}]
+    CANDIDATS.write_text(json.dumps(gardes + neufs, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    if neufs:
+        etat.setdefault("file_reveils", {}).setdefault(cfg["profil_candidats"], []).extend(
+            f"Candidat avec annonce officielle : {c['ticker']} ({c['nom']}, {c['capitalisation_musd']} M$), {c['variation_pct']:+.1f} % "
+            f"ce jour, volume {c['volume']} fois la moyenne ; dépôt SEC du {c['date']} : {c['sujet']} <{c['lien']}>" for c in neufs)
+    return {c["ticker"] for c in gardes + neufs}
 
 
 def depense_du_jour(jour: date) -> float:
     return sum(compta._f(r.get("cout_usd")) or 0 for r in lire_csv(REVEILS) if r["date_heure"][:10] == jour.isoformat())
+
+
+def compter(ligne: dict, sortie: dict) -> None:
+    """Ajoute les tokens, le coût et le modèle d'un appel à la ligne du journal."""
+    u = sortie.get("usage", {})
+    ligne["tokens_entree"] = ligne.get("tokens_entree", 0) + sum(
+        u.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    ligne["tokens_sortie"] = ligne.get("tokens_sortie", 0) + u.get("output_tokens", 0)
+    ligne["cout_usd"] = round(ligne.get("cout_usd", 0) + (sortie.get("total_cost_usd") or 0), 6)
+    ligne["modele"] = " ".join(dict.fromkeys([*ligne.get("modele", "").split(), *sortie.get("modelUsage", {})]))
+
+
+def lire_reponse(sortie: dict) -> dict:
+    rep = sortie.get("structured_output") or json.loads(sortie.get("result") or "{}")
+    if not rep:
+        raise RuntimeError(f"réponse vide ou hors schéma ({sortie.get('subtype', '?')})")
+    return rep
 
 
 def carnet(profil: str) -> Path:
@@ -645,11 +699,12 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             return reveil.construire_prompt(profil, evenements, compte, resume, ordres, cours, lire_csv(NOTES), textes,
                                             maintenant, univers)
 
-        prompt, autorises = dossier(univers_du_profil(profil))
+        prompt, autorises = dossier(univers_du_profil(profil, cfg))
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil,
                  "evenements": " | ".join(evenements)[:500], "ordres_acceptes": 0, "ordres_refuses": "", "mode": mode}
         reponse = None
         en_plus: list[str] = []
+        enquete: set[str] = set()  # titres dont l'agent (pas le relecteur) a ouvert le dossier
 
         def demander(texte: str, schema: dict | None = None, systeme: str | None = None) -> dict:
             """Un appel, dans le budget et le temps qui restent au réveil ; tokens et coût s'ajoutent à la ligne."""
@@ -664,17 +719,11 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 raise RuntimeError("plus assez de temps dans ce passage")
             sortie = appeler(texte, list(TYPES), modele, schema_reponse=schema, effort=ligne["effort"], delai_s=min(900, reste),
                              budget_usd=max(0.01, cfg["reveils_budget_reveil_usd"] - ligne.get("cout_usd", 0)), **options)
-            u = sortie.get("usage", {})
-            ligne["tokens_entree"] = ligne.get("tokens_entree", 0) + sum(
-                u.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-            ligne["tokens_sortie"] = ligne.get("tokens_sortie", 0) + u.get("output_tokens", 0)
-            ligne["cout_usd"] = round(ligne.get("cout_usd", 0) + (sortie.get("total_cost_usd") or 0), 6)
-            ligne["modele"] = " ".join(dict.fromkeys([*ligne.get("modele", "").split(), *sortie.get("modelUsage", {})]))
+            if systeme != reveil.SYSTEME_CRITIQUE:
+                enquete.update(sortie.get("enquete", []))
+            compter(ligne, sortie)
             # après le coût : une réponse hors schéma (possible avec 5.6) compte quand même dans le budget du jour
-            rep = sortie.get("structured_output") or json.loads(sortie.get("result") or "{}")
-            if not rep:
-                raise RuntimeError(f"réponse vide ou hors schéma ({sortie.get('subtype', '?')})")
-            return rep
+            return lire_reponse(sortie)
 
         try:
             if mode == "arret":
@@ -683,7 +732,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             if reponse.get("decision") == "ordres" and reponse.get("ordres"):
                 vendus = reveil.ventes_recentes(lire_csv(EXECUTIONS), profil, jour)
                 refus = reveil.valider(reponse, profil, compte, ordres, cours, autorises, set(TYPES), jour, maintenant,
-                                       vendus)[1]
+                                       vendus, enquete)[1]
                 proposes = sorted({str(o.get("ticker", "")).strip() for o in reponse["ordres"]} & set(autorises))
                 reponse, trace, en_plus = reveil.relire(dossier(proposes)[0], reponse, refus, list(TYPES), cours, demander)
                 ligne["relecture"] = json.dumps(trace, ensure_ascii=False)
@@ -699,7 +748,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 ordres, compte = situation()  # relire : le bot a pu exécuter des ordres pendant l'appel
                 vendus = reveil.ventes_recentes(lire_csv(EXECUTIONS), profil, jour)
                 acceptes, refus = reveil.valider(reponse, profil, compte, ordres, cours, autorises,
-                                                 set(TYPES), jour, maintenant, vendus)
+                                                 set(TYPES), jour, maintenant, vendus, enquete)
                 note = " ".join(str(reponse.get("carnet", "")).split())[:400]
                 if note:
                     CARNETS.mkdir(exist_ok=True)
@@ -715,10 +764,69 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                              previsions=json.dumps(reveil.previsions(reponse, acceptes), ensure_ascii=False))
             ligne["duree_s"] = round(time.time() - debut)
             ajouter_csv(REVEILS, CHAMPS_REVEILS, [ligne])
+            if reponse:
+                with REFLEXIONS.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({
+                        **{k: ligne.get(k, "") for k in ("date_heure", "profil", "decision", "explication", "modele", "effort")},
+                        "evenements": evenements, "enquete": sorted(enquete), "reflexion": reponse.get("reflexion", {}),
+                        "ordres": [{k: o[k] for k in ("id", "type", "ticker", "raison")} for o in acceptes],
+                        "refus": en_plus + refus, "relecture": json.loads(ligne.get("relecture") or "null"),
+                        "previsions": json.loads(ligne["previsions"])}, ensure_ascii=False) + "\n")
             print(f"[reveil] {profil} : {ligne['decision']}, {len(acceptes)} ordre(s), {ligne.get('cout_usd', '')} $")
             if sync:
-                git_push([ORDRES, REVEILS, CARNETS], f"réveil {profil} : {ligne['decision']}, {len(acceptes)} ordre(s)")
+                git_push([ORDRES, REVEILS, REFLEXIONS, CARNETS], f"réveil {profil} : {ligne['decision']}, {len(acceptes)} ordre(s)")
         return ligne
+
+
+def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appeler_claude) -> dict:
+    """L'agent du mixte donne son avis sur les ordres de l'algo. En cas de panne, ils passent tels quels."""
+    with verrou(VERROU_REVEIL):
+        debut, maintenant = time.time(), datetime.now().astimezone()
+        cours = {p["ticker"]: compta._f(p["cours_eur"]) for p in lire_csv(PRIX)}
+        proposes = [o for o in lire_csv(ORDRES) if o["profil"] == profil and o["statut"] == "propose"]
+        compte = compta.calculer_comptes([profil], lire_csv(VERSEMENTS), mixte.avec_passe_du_jumeau(
+            lire_csv(EXECUTIONS), [profil], cfg["mixte_depuis"]), maintenant.date(), cfg["part_pea_pct"], cfg["pea_depuis"])[profil]
+        mode = reveil.mode_effectif(cfg, depense_du_jour(maintenant.date()), maintenant)
+        ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil, "mode": mode, "decision": "avis",
+                 "evenements": f"{len(proposes)} ordre(s) de l'algo à examiner", "ordres_acceptes": 0,
+                 "effort": cfg["reveils_effort"]}
+        reponse = None
+        try:
+            if mode != "complet":
+                raise RuntimeError("budget du jour atteint : pas d'avis")
+            if proposes:
+                textes = {"fiche": reveil.fiche(AGENTS, profil.removesuffix(mixte.SUFFIXE))}
+                for f in ACTUS.glob("*.md") if ACTUS.exists() else []:
+                    textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
+                resume = next((r for r in lire_csv(COMPTES) if r["profil"] == profil), {})
+                sortie = appeler(mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant), [],
+                                 cfg["reveils_modele"], systeme=mixte.SYSTEME, schema_reponse=mixte.SCHEMA, outils=RACINE,
+                                 effort=cfg["reveils_effort"], budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900)
+                compter(ligne, sortie)
+                reponse = lire_reponse(sortie)
+        except Exception as e:
+            ligne.update(decision="erreur", explication=str(e)[:300])
+            print(f"[mixte] {profil} : {e}", file=sys.stderr)
+        with verrou(VERROU_ORDRES):
+            if sync:
+                git_pull()
+            ordres = lire_csv(ORDRES)
+            avis, freines = mixte.appliquer(reponse, profil, ordres, cours, maintenant, cfg["min_ordre_eur"])
+            ecrire_csv(ORDRES, CHAMPS_ORDRES, ordres + freines)
+            ajouter_csv(MIXTE, mixte.CHAMPS, avis)
+            ligne.update(ordres_acceptes=sum(a["part_gardee_pct"] > 0 for a in avis), duree_s=round(time.time() - debut),
+                         explication=ligne.get("explication") or " | ".join(f"{a['ticker']} {a['avis']}" for a in avis)[:500])
+            ajouter_csv(REVEILS, CHAMPS_REVEILS, [ligne])
+            print(f"[mixte] {profil} : {len(avis)} avis, {len(freines)} frein(s), {ligne.get('cout_usd', '')} $")
+            if sync:
+                git_push([ORDRES, REVEILS, MIXTE], f"mixte {profil} : {len(avis)} avis, {len(freines)} frein(s)")
+        return ligne
+
+
+def reveiller(profil: str, evenements: list[str], cfg: dict, sync: bool) -> dict:
+    if profil.endswith(mixte.SUFFIXE):
+        return faire_reveil_mixte(profil, cfg, sync)
+    return faire_reveil(profil, evenements, cfg, sync)
 
 
 # ---------- git ----------
@@ -766,14 +874,18 @@ def passage(cfg: dict, sync: bool) -> None:
     historiques = lire_csv(EXECUTIONS)
     strats = lire_strategies()
     doubles = jumeaux(strats, cfg["profils"], jour, cfg.get("mesure_depuis", ""))
-    strats.update(doubles)
-    comptes = compta.calculer_comptes(cfg["profils"] + list(doubles), lire_csv(VERSEMENTS), historiques, jour,
+    mixtes = {p.removesuffix(SUFFIXE_JUMEAU) + mixte.SUFFIXE: s for p, s in doubles.items()
+              if cfg["mixte_depuis"] and jour.isoformat() >= cfg["mixte_depuis"]}
+    strats.update(doubles | mixtes)
+    passe = mixte.avec_passe_du_jumeau(historiques, list(mixtes), cfg["mixte_depuis"])
+    comptes = compta.calculer_comptes(cfg["profils"] + list(doubles) + list(mixtes), lire_csv(VERSEMENTS), passe, jour,
                                      cfg["part_pea_pct"], cfg["pea_depuis"])
     detenus = {t for c in comptes.values() for q in (c, c["pea"]) for t in q["positions"]}
     cibles = {t for s in strats.values() for cle in ("cibles", "socle") if isinstance(s.get(cle), dict)
               for t in s[cle]}
     cibles |= {t for s in strats.values() if isinstance(s.get("univers"), list) for t in s["univers"]}
-    tickers = tickers_suivis(ordres, detenus | cibles | {cfg["ticker_reference"]})
+    vus = {c["ticker"] for c in lire_candidats()}
+    tickers = tickers_suivis(ordres, detenus | cibles | vus | {cfg["ticker_reference"]})
     if not tickers:
         print("Aucun ticker à suivre.")
         return
@@ -783,17 +895,21 @@ def passage(cfg: dict, sync: bool) -> None:
     prix_actuels = {t: i["cours_eur"] for t, i in cours.items()}
     for profil, strat in strats.items():  # à chaque passage : un stop n'attend pas
         if "stops" in strat and profil in comptes and not strategies.valider(strat):
-            ordres += strategies.ordres_stops(profil, strat["stops"], comptes[profil], historiques, ordres,
+            ordres += strategies.ordres_stops(profil, strat["stops"], comptes[profil], passe, ordres,
                                               prix_actuels, jour)
     # Paris fermé (férié) : les ordres du jour expireraient sans être passés, les règles attendent le lendemain
     paris_cote = cours.get(cfg["ticker_reference"], {}).get("jour") == jour.isoformat()
     if paris_cote and jour.weekday() < 5 and maintenant.strftime("%H:%M") >= cfg["heure_strategies"]:
-        ordres += ordres_des_bots(strats, comptes, cours, jour, cfg, etat, executions=historiques)
+        ordres += mixte.proposer(ordres_des_bots(strats, comptes, cours, jour, cfg, etat, executions=passe), ordres, jour)
+    etat["mixte_en_attente"], en_retard = mixte.en_attente(ordres, etat.get("mixte_en_attente", {}), maintenant)
+    avis = []
+    for profil in en_retard:
+        avis += mixte.appliquer(None, profil, ordres, prix_actuels, maintenant)[0]
     fermes = {t for t, i in cours.items() if not bourse_ouverte(t, i["jour"], maintenant)}
     executions = traiter_ordres(ordres, cours, cfg["frais_pct"], maintenant, comptes, fermes)
     deja = set(etat.get("alertes_envoyees", []))
     alertes = detecter_alertes(cours, cfg["seuil_alerte_pct"], deja, maintenant)
-    etat["alertes_envoyees"] = sorted(c for c in deja if c.startswith(jour.isoformat()))
+    etat["alertes_envoyees"] = sorted(c for c in deja if c[:10] >= (jour - timedelta(days=7)).isoformat())
 
     if cfg["reveils_actifs"] and not os.environ.get("BOT_SANS_REVEIL"):
         pilotes = {p for p, s in strats.items() if strategies.pilote_par_bot(s)}
@@ -803,6 +919,9 @@ def passage(cfg: dict, sync: bool) -> None:
         file = file_du_jour(etat, maintenant, cfg, [p.removesuffix(SUFFIXE_JUMEAU) for p in doubles])
         for profil, e in evts.items():
             file.setdefault(profil, []).extend(e)
+        for profil, depuis in etat["mixte_en_attente"].items():
+            if depuis == maintenant.isoformat(timespec="seconds"):  # proposés à ce passage
+                file.setdefault(profil, []).append("Ordres de l'algo à examiner")
         lancer_reveil(file, etat.setdefault("journal_reveils", {}), maintenant, cfg)
 
     statuts_changes = [o.get("statut") for o in ordres] != statuts_avant
@@ -810,6 +929,7 @@ def passage(cfg: dict, sync: bool) -> None:
         ecrire_csv(ORDRES, CHAMPS_ORDRES, ordres)
     ajouter_csv(EXECUTIONS, CHAMPS_EXECUTIONS, executions)
     ajouter_csv(ALERTES, CHAMPS_ALERTES, alertes)
+    ajouter_csv(MIXTE, mixte.CHAMPS, avis)
     # un ticker sans cours ce passage garde son dernier cours connu
     derniers = {p["ticker"]: compta._f(p["cours_eur"]) for p in lire_csv(PRIX)}
     derniers.update({t: i["cours_eur"] for t, i in cours.items()})
@@ -832,6 +952,8 @@ def passage(cfg: dict, sync: bool) -> None:
         notes = compta.noter(historiques + executions, lire_csv(HISTO_PRIX), cfg["ticker_reference"], impots)
         ecrire_csv(NOTES, CHAMPS_NOTES, notes)
         BILAN.write_text(compta.bilan_markdown(jour, resume, notes), encoding="utf-8")
+        if cfg["profil_candidats"]:
+            tickers = sorted(set(tickers) | chercher_candidats(maintenant, etat, cfg))
         ecrire_actus(tickers, maintenant)
         etat["dernier_bilan"] = jour.isoformat()
         print(f"[bilan] {jour.isoformat()} écrit")
@@ -843,7 +965,7 @@ def passage(cfg: dict, sync: bool) -> None:
 
     fichiers, message = [], "bot : état"
     if statuts_changes or alertes or bilan:
-        fichiers = [ORDRES, EXECUTIONS, ALERTES, PRIX, COMPTES, POSITIONS, HISTO_PRIX, HISTO_COMPTES, NOTES, BILAN, ACTUS]
+        fichiers = [ORDRES, EXECUTIONS, ALERTES, PRIX, COMPTES, POSITIONS, HISTO_PRIX, HISTO_COMPTES, NOTES, BILAN, ACTUS, CANDIDATS, MIXTE]
         message = f"bot : {len(executions)} ordre(s), {len(alertes)} alerte(s)" + (", bilan" if bilan else "")
     elif time.time() - etat.get("dernier_commit_prix", 0) >= cfg["minutes_entre_commits_prix"] * 60:
         fichiers, message = [PRIX, COMPTES, POSITIONS], "bot : cours"
@@ -876,13 +998,13 @@ def main() -> None:
         print(f"[reveil] mode {args.mode}")
         return
     if args.reveil:
-        faire_reveil(args.reveil[0], json.loads(args.reveil[1]), cfg, sync)
+        reveiller(args.reveil[0], json.loads(args.reveil[1]), cfg, sync)
         return
     while True:
         with verrou(VERROU_ORDRES):
             passage(cfg, sync)
         while A_REVEILLER:  # hors du verrou : faire_reveil le reprend pour écrire
-            faire_reveil(*A_REVEILLER.pop(0), cfg, sync)
+            reveiller(*A_REVEILLER.pop(0), cfg, sync)
         if not args.boucle:
             break
         time.sleep(args.boucle)

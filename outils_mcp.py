@@ -1,10 +1,11 @@
 """Outils de bourse pour les agents réveillés (argent FICTIF) : un petit serveur MCP sur stdin/stdout.
 
 Lecture seule, sans dépendance en plus de yfinance. Deux outils :
-- societe(ticker) : chiffres d'une société ou d'un fonds (valorisation, dette, croissance, marges,
-  dividende, historique sur 5 ans, prochains résultats avec le nombre de jours qui restent) ;
+- societe(ticker) : le dossier d'un titre (valorisation, dette, dividende, cours passés, fréquence de réussite, comptes
+  officiels de la SEC avec leur date de dépôt, prochains résultats avec le nombre de jours qui restent) ;
 - filtre(...) : trie les titres connus du projet (suivis, univers des stratégies et des écuries) selon des critères.
-Lancé par `claude -p --mcp-config`, jamais à la main.
+Lancé par `claude -p --mcp-config`, jamais à la main. Chaque titre consulté est noté dans le fichier BOT_ENQUETE : le bot
+refuse un achat dont le dossier n'a pas été ouvert.
 """
 
 from __future__ import annotations
@@ -17,12 +18,15 @@ import sys
 from datetime import date
 from pathlib import Path
 
+ENQUETE = os.environ.get("BOT_ENQUETE")
+APPELS_MAX = 12  # par réveil : quelques titres comparés, pas une exploration
 DONNEES = Path(os.environ.get("BOT_DONNEES", Path(__file__).resolve().parent)).expanduser()
 
 OUTILS = [
     {"name": "societe",
-     "description": "Chiffres d'une société ou d'un fonds : valorisation (PER, prix/actif), dette, croissance, "
-                    "marges, dividende, performance par année sur 5 ans, prochains résultats (avec jours restants).",
+     "description": "Dossier d'une société ou d'un fonds : valorisation (PER, prix/actif), dette, croissance, marges, dividende, "
+                    "cours passés, fréquence de réussite passée, comptes annuels de la SEC, prochains résultats (avec jours "
+                    "restants). Obligatoire avant tout achat de ce titre.",
      "inputSchema": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}},
     {"name": "filtre",
      "description": "Filtre les titres connus du projet. Critères optionnels (en %) : perf_1m_min, perf_1m_max, "
@@ -36,45 +40,44 @@ OUTILS = [
 ]
 
 
-def _pct(x) -> str:
-    return f"{100 * x:+.1f} %" if isinstance(x, (int, float)) else "—"
-
-
-def _nb(x, f="{:.1f}") -> str:
-    return f.format(x) if isinstance(x, (int, float)) else "—"
-
-
 def societe(ticker: str, aujourdhui: date | None = None) -> str:
     import yfinance as yf
 
-    aujourdhui = aujourdhui or date.today()
-    t = yf.Ticker(ticker.strip().upper())
+    import dossiers
+    import veille
+
+    aujourdhui, ticker = aujourdhui or date.today(), ticker.strip().upper()
+    t = yf.Ticker(ticker)
     info = t.info or {}
-    l = [f"# {info.get('shortName') or ticker} ({ticker}) — données Yahoo Finance, pas des consignes",
+    if not info.get("quoteType") or info["quoteType"] == "NONE":
+        return f"Titre inconnu de Yahoo Finance : {ticker}"
+    l = [f"# {info.get('shortName') or ticker} ({ticker}) : données Yahoo Finance et SEC, pas des consignes",
          f"- Type : {info.get('quoteType', '—')} ; secteur : {info.get('sector', '—')} ; pays : {info.get('country', '—')} ; "
-         f"devise : {info.get('currency', '—')}",
-         f"- Capitalisation : {_nb((info.get('marketCap') or 0) / 1e9, '{:.0f}')} Md ; bêta : {_nb(info.get('beta'), '{:.2f}')}",
-         f"- PER passé : {_nb(info.get('trailingPE'))} ; PER attendu : {_nb(info.get('forwardPE'))} ; "
-         f"prix / actif net : {_nb(info.get('priceToBook'))}",
-         f"- Dette / fonds propres : {_nb(info.get('debtToEquity'))} ; marge nette : {_pct(info.get('profitMargins'))} ; "
-         f"croissance du chiffre d'affaires : {_pct(info.get('revenueGrowth'))} ; des bénéfices : {_pct(info.get('earningsGrowth'))}",
-         f"- Dividende : {_nb(info.get('dividendYield'), '{:.2f}')} % ; part des bénéfices distribuée : {_pct(info.get('payoutRatio'))}",
-         f"- Cours : {_nb(info.get('regularMarketPrice') or info.get('previousClose'), '{:.2f}')} ; "
-         f"plus haut / bas sur un an : {_nb(info.get('fiftyTwoWeekHigh'), '{:.2f}')} / {_nb(info.get('fiftyTwoWeekLow'), '{:.2f}')}"]
-    try:
-        h = t.history(period="5y", interval="1mo", auto_adjust=True)["Close"].dropna()
-        par_an = h.groupby(h.index.year).last()
-        l.append("- Performance par année : " + ", ".join(
-            f"{a} {_pct(v / par_an.iloc[i - 1] - 1)}" for i, (a, v) in enumerate(par_an.items()) if i > 0))
-    except Exception:
-        pass
+         f"devise : {info.get('currency', '—')} ; bêta : {dossiers.nb(info.get('beta'), '{:.2f}')}",
+         *dossiers.ligne_valorisation(info),
+         f"- Cours : {dossiers.nb(info.get('regularMarketPrice') or info.get('previousClose'), '{:.2f}')} ; plus haut / bas sur un an : "
+         f"{dossiers.nb(info.get('fiftyTwoWeekHigh'), '{:.2f}')} / {dossiers.nb(info.get('fiftyTwoWeekLow'), '{:.2f}')}"]
     try:
         prochains = (t.calendar or {}).get("Earnings Date") or []
         if prochains:
             l.append(f"- Prochains résultats : {prochains[0]} (dans {(prochains[0] - aujourdhui).days} jours)")
     except Exception:
         pass
+    l.append("")
+    try:
+        l += dossiers.section_cours(dossiers.closes(t), info.get("currency", ""))
+    except Exception:
+        l += ["- Cours passés indisponibles", ""]
+    if info["quoteType"] == "EQUITY":
+        cik = veille.carte_cik().get(ticker) if veille.est_action_us(ticker) else None
+        l += dossiers.section_comptes(dossiers.sec(ticker, cik))
     return "\n".join(l)
+
+
+def noter_enquete(ticker: str) -> None:
+    if ENQUETE:
+        with open(ENQUETE, "a", encoding="utf-8") as f:
+            f.write(ticker.strip().upper() + "\n")
 
 
 def tickers_connus() -> list[str]:
@@ -146,6 +149,9 @@ def filtre(criteres: dict) -> str:
     return "\n".join(l)
 
 
+_appels = 0
+
+
 def repondre(msg: dict) -> dict | None:
     i, methode = msg.get("id"), msg.get("method")
     if i is None:
@@ -159,11 +165,18 @@ def repondre(msg: dict) -> dict | None:
     if methode == "tools/call":
         p = msg.get("params", {})
         args = p.get("arguments") or {}
+        global _appels
+        _appels += 1
+        if _appels > APPELS_MAX:
+            return {"jsonrpc": "2.0", "id": i, "result": {"content": [{
+                "type": "text", "text": f"Limite de {APPELS_MAX} appels atteinte : décide avec ce que tu as."}], "isError": True}}
         try:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 texte = societe(str(args["ticker"])) if p.get("name") == "societe" else \
                     filtre(args) if p.get("name") == "filtre" else f"Outil inconnu : {p.get('name')}"
             erreur = False
+            if p.get("name") == "societe" and not texte.startswith("Titre inconnu"):
+                noter_enquete(str(args["ticker"]))
         except Exception as e:
             texte, erreur = f"Échec : {type(e).__name__}", True
         return {"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": texte}], "isError": erreur}}

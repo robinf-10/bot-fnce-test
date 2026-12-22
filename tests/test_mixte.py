@@ -1,0 +1,166 @@
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+RACINE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(RACINE))
+import bot  # noqa: E402
+import mixte  # noqa: E402
+
+PARIS = ZoneInfo("Europe/Paris")
+M, J = "2 Value (mixte)", "2 Value (jumeau)"
+MAINTENANT = datetime(2027, 1, 4, 9, 45, tzinfo=PARIS)
+COURS = {"VTV": 200.0, "KO": 50.0}
+
+
+def propose(ident="a1", ticker="KO", **kw):
+    return {"id": ident, "cree_le": "2027-01-04", "profil": M, "type": "ACHAT_MARCHE", "ticker": ticker, "quantite": "",
+            "montant_eur": 100, "seuil_eur": "", "expire_le": "2027-01-04", "statut": "propose", "raison": "bot : x", **kw}
+
+
+def avis(ident="a1", choix="bloque", **kw):
+    return {"ordre_id": ident, "avis": choix, "part_gardee_pct": None, "motif": "mauvaise_nouvelle", "fait": "enquête ouverte",
+            "date_fait": "2027-01-03", "source": "https://sec.gov/x", "explication": "risque", **kw}
+
+
+class TestAvis(unittest.TestCase):
+    def appliquer(self, *a, ordres=None):
+        ordres = ordres or [propose()]
+        j, f = mixte.appliquer({"avis": list(a)}, M, ordres, COURS, MAINTENANT, 10)
+        return ordres, j, f
+
+    def test_confirme(self):
+        o, j, f = self.appliquer(avis(choix="confirme"))
+        self.assertEqual((o[0]["statut"], o[0]["montant_eur"], f, j[0]["avis"]), ("ouvert", 100, [], "confirme"))
+
+    def test_bloque_puis_reduit(self):
+        o, j, f = self.appliquer(avis())
+        self.assertEqual((o[0]["statut"], f[0]["statut"], f[0]["montant_eur"], f[0]["expire_le"]),
+                         ("bloque", "freine", 100, "2027-02-03"))
+        o, j, f = self.appliquer(avis(choix="reduit", part_gardee_pct=40))
+        self.assertEqual((o[0]["statut"], o[0]["montant_eur"], f[0]["montant_eur"], j[0]["montant_eur"]), ("ouvert", 40, 60, 100))
+
+    def test_reduction_trop_petite_pour_etre_passee(self):
+        o, j, f = self.appliquer(avis(choix="reduit", part_gardee_pct=5))
+        self.assertEqual((o[0]["statut"], f[0]["montant_eur"], j[0]["part_gardee_pct"]), ("bloque", 100, 0))
+
+    def test_vente_en_quantite(self):
+        o, j, f = self.appliquer(avis(choix="reporte"), ordres=[propose(type="VENTE_MARCHE", montant_eur="", quantite=3)])
+        self.assertEqual((f[0]["quantite"], f[0]["expire_le"], j[0]["montant_eur"]), (3, "2027-01-11", 150))
+
+    def test_frein_sans_preuve_refuse(self):
+        for manque in ({"motif": "aucun"}, {"fait": " "}, {"source": ""}, {"date_fait": None}, {"date_fait": "2026-10-01"},
+                       {"choix": "reduit"}):
+            o, j, f = self.appliquer(avis(**manque))
+            self.assertEqual((o[0]["statut"], o[0]["montant_eur"], f, j[0]["avis"]), ("ouvert", 100, [], "confirme"), manque)
+
+    def test_silence_ou_ordre_inconnu(self):
+        o, j, f = self.appliquer(avis("inventé"))
+        self.assertEqual((o[0]["statut"], j[0]["avis"], f), ("ouvert", "sans_avis", []))
+
+    def test_titre_freine_pas_repropose(self):
+        o, _, f = self.appliquer(avis())
+        demain = [propose("b1", statut="ouvert"), propose("b2", "VTV", statut="ouvert"),
+                  propose("b3", statut="ouvert", type="VENTE_MARCHE"), propose("b4", statut="ouvert", enveloppe="PEA")]
+        r = mixte.proposer(demain, o + f, date(2027, 1, 5))
+        self.assertEqual([(x["id"], x["statut"]) for x in r], [("b2", "propose"), ("b3", "propose"), ("b4", "ouvert")])
+        self.assertEqual(len(mixte.proposer(demain, o + f, date(2027, 2, 4))), 4)  # le frein a pris fin
+
+
+class TestCircuit(unittest.TestCase):
+    """Le bot entier, avec une horloge et des cours simulés, du rodage au premier mois du mixte."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        d = self.tmp / "data"
+        d.mkdir()
+        (d / "versements.csv").write_text("date,montant_eur\n2026-12-18,400\n2027-01-01,500\n")
+        (self.tmp / "config.json").write_text(json.dumps({
+            "profils": ["2 Value"], "mesure_depuis": "2026-12-21", "mixte_depuis": "2027-01-01", "heure_bilan": "23:59",
+            "part_pea_pct": {"2 Value": 25}, "reveils_econome_semaine": ""}))
+        (self.tmp / "ecuries.json").write_text(json.dumps({"2 Value": {"base": {
+            "cibles": {"VTV": 0.6, "KO": 0.4}, "rythme": "immediat", "ecart_max": 0.05}}}))
+        chemins = {k: d / v.name for k, v in vars(bot).items() if isinstance(v, Path) and v.parent == bot.DATA}
+        self.quand = None
+        test = self
+
+        class Horloge(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return test.quand
+
+        def cours(tickers, devises):
+            px = {"VTV": 200.0, "KO": 50.0 + (self.quand.date() - date(2026, 12, 21)).days, "DCAM.PA": 6.0}
+            return {t: {"cours_eur": px[t], "devise": "EUR", "cours_brut": px[t], "cloture_veille_eur": px[t],
+                        "jour": self.quand.date().isoformat()} for t in tickers}
+
+        self.patchs = [mock.patch.multiple(bot, DATA=d, DONNEES=self.tmp, CONFIG=self.tmp / "config.json",
+                                           STRATEGIES=self.tmp / "strategies.json", AGENTS=self.tmp / "agents",
+                                           datetime=Horloge, recuperer_cours=cours, **chemins),
+                       mock.patch.dict("os.environ", {"BOT_REVEIL_SYNCHRONE": "1"})]
+        for p in self.patchs:
+            p.start()
+        bot.A_REVEILLER.clear()
+
+    def tearDown(self):
+        for p in self.patchs:
+            p.stop()
+        bot.A_REVEILLER.clear()
+        shutil.rmtree(self.tmp)
+
+    def jouer(self, debut, jours, reponse):
+        """Un passage toutes les heures ; les réveils du mixte reçoivent `reponse(ordres proposés)`, ceux de l'agent rien."""
+        for n in range(jours):
+            for h in range(9, 22):
+                self.quand = datetime.combine(debut + timedelta(days=n), datetime.min.time(), PARIS).replace(hour=h, minute=40)
+                cfg = bot.lire_config()
+                bot.passage(cfg, False)
+                while bot.A_REVEILLER:
+                    profil, _ = bot.A_REVEILLER.pop(0)
+                    if profil == M:
+                        prop = [o for o in bot.lire_csv(bot.ORDRES) if o["profil"] == M and o["statut"] == "propose"]
+                        bot.faire_reveil_mixte(M, cfg, False, lambda *a, **k: {"structured_output": {"avis": reponse(prop)}})
+
+    def compte(self, profil):
+        r = next(r for r in bot.lire_csv(bot.COMPTES) if r["profil"] == profil)
+        return {k: v for k, v in r.items() if k != "profil"}
+
+    def test_depart_copie_puis_identique_si_l_agent_confirme(self):
+        self.jouer(date(2026, 12, 21), 3, lambda p: [])
+        self.assertNotIn(M, [r["profil"] for r in bot.lire_csv(bot.COMPTES)])  # rien avant le départ
+        self.jouer(date(2027, 1, 1), 1, lambda p: [])  # jour férié : dans la vraie vie, aucun cours du jour
+        self.jouer(date(2027, 1, 4), 8, lambda p: [avis(o["id"], "confirme") for o in p])
+        self.assertEqual(self.compte(M), self.compte(J))
+        self.assertGreater(len(bot.lire_csv(bot.MIXTE)), 0)
+        self.assertEqual({a["profil"] for a in bot.lire_csv(bot.MIXTE)}, {M})
+
+    def test_agent_muet_les_ordres_passent(self):
+        self.jouer(date(2027, 1, 4), 2, lambda p: [])
+        self.assertEqual({a["avis"] for a in bot.lire_csv(bot.MIXTE)}, {"sans_avis"})
+        self.assertEqual(self.compte(M), self.compte(J))
+
+    def test_frein_garde_l_argent_et_n_est_pas_repropose(self):
+        self.jouer(date(2027, 1, 4), 5, lambda p: [
+            avis(o["id"], "bloque" if o["ticker"] == "KO" else "confirme", date_fait="2027-01-04") for o in p])
+        pos = {(r["profil"], r["ticker"]) for r in bot.lire_csv(bot.POSITIONS)}
+        self.assertIn((J, "KO"), pos)
+        self.assertNotIn((M, "KO"), pos)
+        self.assertEqual(sum(a["avis"] == "bloque" for a in bot.lire_csv(bot.MIXTE)), 1)
+        self.assertFalse([o for o in bot.lire_csv(bot.ORDRES) if o["statut"].startswith("erreur")])
+
+    def test_sans_reveil_l_ordre_passe_apres_trois_heures(self):
+        with mock.patch.dict("os.environ", {"BOT_SANS_REVEIL": "1"}):
+            self.jouer(date(2027, 1, 4), 1, lambda p: [])
+        ex = [e for e in bot.lire_csv(bot.EXECUTIONS) if e["profil"] == M and e["enveloppe"] != "PEA"]
+        self.assertTrue(ex)
+        self.assertEqual({a["avis"] for a in bot.lire_csv(bot.MIXTE)}, {"sans_avis"})
+
+
+if __name__ == "__main__":
+    unittest.main()

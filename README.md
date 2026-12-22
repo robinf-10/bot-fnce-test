@@ -29,21 +29,32 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
    **Essaie, vérifie, corrige** : si l'agent propose des ordres, un relecteur neuf, qui ne voit que les ordres et le
    dossier (pas les raisons), cherche à les démolir. L'agent répond une seule fois : il garde, réduit ou annule, sans
    pouvoir ajouter un titre ni un montant. Tout est gardé dans la colonne `relecture` de `data/reveils.csv`.
+   **Enquête obligatoire** : un achat est refusé si l'agent n'a pas ouvert le dossier du titre avec l'outil `societe`
+   (le serveur note chaque dossier ouvert). Sans outils, donc en mode `econome`, il ne peut pas acheter.
+   **Journal de réflexion** (`data/reflexions.jsonl`) : ce qui a déclenché la décision, les faits et leur source, l'option
+   écartée, ce qui ferait changer d'avis. C'est l'explication de l'agent, à comparer plus tard au résultat.
    **Modes** (`reveils_mode`, ou `python bot.py --mode complet|econome|arret`) :
    - `complet` : l'agent enquête en lecture seule : recherche web, pages d'une liste de sites financiers,
-     et `outils_mcp.py` (`societe` : chiffres d'un titre ; `filtre` : titres du projet selon des critères).
+     et `outils_mcp.py` (`societe` : dossier d'un titre, écrit par `dossiers.py` : valorisation, cours
+     passés, fréquence de réussite, comptes annuels de la SEC avec leur date de dépôt ; `filtre` : titres du projet selon des critères).
      Ni terminal, ni écriture de fichier.
    - `econome` : sans outils, petit modèle (`reveils_modele_econome`) ; `arret` : aucun réveil.
    - Garde-fou : au-delà de `reveils_budget_jour_usd` dépensés dans la journée, passage en `econome` ;
      au double, `arret` jusqu'au lendemain. Chaque réveil est plafonné à `reveils_budget_reveil_usd`.
    - `reveils_econome_semaine` ("08:00-19:00") : en semaine sur cette plage, `complet` devient `econome`.
 7. Le soir (22h30) : relevé des cours, note de chaque décision contre la Référence à 1, 7, 30, 90, 180 et 365 jours,
-   `data/bilan.md`, actualités Yahoo par ticker.
+   `data/bilan.md`, actualités Yahoo par ticker. Si `profil_candidats` est réglé, le bot cherche les petites valeurs
+   américaines en forte hausse qu'un dépôt SEC récent explique (`data/candidats.json`) et réveille ce profil.
 8. `git push` des données vers le repo privé.
 
 **Bots jumeaux** : chaque profil piloté par un agent a un témoin, « <profil> (jumeau) », qui joue sans IA
 la stratégie de base de son écurie (`ecuries.json`) avec les mêmes versements, depuis `mesure_depuis`. Ce
 jour-là, à `heure_demarrage`, chaque agent est réveillé une fois pour investir sa liquidité.
+
+**Mixte** (`mixte.py`, à partir de `mixte_depuis`) : « <profil> (mixte) » part d'une copie du compte du jumeau et joue la même
+stratégie, mais un agent examine chaque ordre avant son départ. Il confirme, réduit, reporte ou bloque ; un frein doit
+citer un fait daté et sa source. Sans avis au bout de 3 heures, l'ordre passe tel quel. Les stops ne sont pas freinables.
+Chaque avis est gardé dans `data/mixte.csv` pour être noté.
 
 ## Ce que ce repo ne contient pas
 

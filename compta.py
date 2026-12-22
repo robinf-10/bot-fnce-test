@@ -29,8 +29,8 @@ def _f(x) -> float:
 
 
 def part_pea(parts: dict | None, profil: str) -> float:
-    """Part PEA (en %) d'un profil ; un jumeau prend celle de son agent."""
-    return float((parts or {}).get(profil.removesuffix(" (jumeau)"), 0))
+    """Part PEA (en %) d'un profil ; un jumeau et un mixte prennent celle de leur agent."""
+    return float((parts or {}).get(profil.removesuffix(" (jumeau)").removesuffix(" (mixte)"), 0))
 
 
 def poche(c: dict, enveloppe: str | None) -> dict:

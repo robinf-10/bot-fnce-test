@@ -193,5 +193,73 @@ def _section_bourse(t, maintenant: datetime) -> list[str]:
     return ["## Bourse (Yahoo Finance)", "", *l, ""] if l else []
 
 
+def section_dossier(t) -> list[str]:
+    """Valorisation et cours passés d'un yfinance.Ticker : les critères que les fiches demandent."""
+    import dossiers
+
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            info = t.info or {}
+            val = dossiers.ligne_valorisation(info)
+        except Exception:
+            info, val = {}, []
+        try:
+            cours = dossiers.section_cours(dossiers.closes(t), info.get("currency", ""))
+        except Exception:
+            cours = []
+    return (["## Valorisation (Yahoo Finance)", "", *val, ""] if val else []) + cours
+
+
+# Un dépôt 8-K qui annonce quelque chose : la SEC numérote les sujets. Les autres (dirigeants, votes) ne comptent pas.
+CATALYSEURS = {"1.01": "accord important", "2.01": "acquisition ou cession terminée", "2.02": "résultats publiés",
+               "7.01": "information aux investisseurs", "8.01": "autre événement"}
+
+
+def catalyseur(soumissions: dict, cik: int, maintenant: datetime, jours: int = 3) -> dict | None:
+    """Le dernier 8-K récent qui porte une vraie annonce : {date, sujet, lien}."""
+    r = (soumissions.get("filings") or {}).get("recent") or {}
+    for forme, jour, sujets, acc, doc in zip(r.get("form", []), r.get("filingDate", []), r.get("items", []),
+                                             r.get("accessionNumber", []), r.get("primaryDocument", [])):
+        if (maintenant.date() - datetime.fromisoformat(jour).date()).days > jours:
+            return None  # du plus récent au plus ancien
+        noms = [CATALYSEURS[s] for s in sujets.split(",") if s in CATALYSEURS]
+        if forme == "8-K" and noms:
+            return {"date": jour, "sujet": ", ".join(noms),
+                    "lien": f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/{doc}"}
+    return None
+
+
+def petites_valeurs_en_hausse() -> list[dict]:
+    """Petites valeurs américaines (0,3 à 5 Md$) en hausse de plus de 5 % ce jour, assez échangées pour être achetables."""
+    import yfinance as yf
+    from yfinance import EquityQuery as Q
+
+    q = Q("and", [Q("eq", ["region", "us"]), Q("is-in", ["exchange", "NMS", "NYQ", "NGM", "NCM", "ASE"]),
+                  Q("btwn", ["intradaymarketcap", 3e8, 5e9]), Q("gt", ["percentchange", 5]),
+                  Q("gt", ["avgdailyvol3m", 300_000]), Q("gt", ["intradayprice", 5])])
+    return [x for x in yf.screen(q, sortField="percentchange", sortAsc=False, size=100).get("quotes", [])
+            if x.get("quoteType") == "EQUITY"]
+
+
+def candidats(cotes: list[dict], ciks: dict[str, int], maintenant: datetime, lire=_get, n: int = 5) -> list[dict]:
+    """Parmi ces valeurs, celles qu'une annonce officielle récente explique, les plus échangées d'abord."""
+    res = []
+    for x in cotes:
+        t, cik = x["symbol"], ciks.get(x["symbol"])
+        volume = (x.get("regularMarketVolume") or 0) / (x.get("averageDailyVolume3Month") or float("inf"))
+        if not cik or volume < 1.5:
+            continue
+        time.sleep(0.15)
+        try:
+            c = catalyseur(json.loads(lire(f"https://data.sec.gov/submissions/CIK{cik:010d}.json") or b"{}"), cik, maintenant)
+        except (ValueError, KeyError, TypeError):
+            continue
+        if c:
+            res.append({"ticker": t, "nom": _propre(x.get("shortName"), 60), "vu_le": maintenant.date().isoformat(),
+                        "capitalisation_musd": round((x.get("marketCap") or 0) / 1e6),
+                        "variation_pct": round(x.get("regularMarketChangePercent") or 0, 1), "volume": round(volume, 1), **c})
+    return sorted(res, key=lambda c: -c["volume"])[:n]
+
+
 def est_action_us(ticker: str) -> bool:
     return "." not in ticker and "-" not in ticker
