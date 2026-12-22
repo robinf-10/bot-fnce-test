@@ -164,6 +164,11 @@ class TestReveilComplet(unittest.TestCase):
         self.patch.stop()
         shutil.rmtree(self.tmp)
 
+    def test_reponse_vide_journalisee_en_erreur(self):
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_econome_semaine="")
+        ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, lambda *a, **kw: {"result": "", "total_cost_usd": 0.1})
+        self.assertEqual((ligne["decision"], ligne["cout_usd"]), ("erreur", 0.1))
+
     def test_bout_en_bout(self):
         vu = {}
 

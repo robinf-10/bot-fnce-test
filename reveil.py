@@ -239,7 +239,7 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "Vente : quantite, au plus ce que tu détiens. expire_le : AAAA-MM-JJ dans les 30 jours (null = 14 jours).",
           f"Pas de rachat d'un titre que tu as vendu depuis moins de {JOURS_SANS_RACHAT} jours.",
           "Coûts : un aller-retour (achat puis vente) coûte environ 1 % de frais, et une vente avec plus-value "
-          "en compte-titres déclenche tout de suite 31,4 % d'impôt sur le gain (en PEA, rien avant la sortie). "
+          "en compte-titres coûte 31,4 % d'impôt sur le gain, prélevé le 15/09 de l'année suivante (en PEA, rien avant la sortie). "
           "N'agis que si le gain attendu dépasse nettement ces coûts : pas de petits allers-retours.",
           "Pour chaque ordre, ta prévision du rendement du titre sur 3 mois (prevision_3m_pct, en %) et une "
           "fourchette bas_pct-haut_pct où tu le vois 8 fois sur 10 : elles seront comparées au réel et notées.",

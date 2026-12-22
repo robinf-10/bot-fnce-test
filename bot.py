@@ -635,12 +635,15 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 ligne["effort"] = "low"
                 sortie = appeler(prompt, list(TYPES), cfg["reveils_modele_econome"],
                                  budget_usd=cfg["reveils_budget_reveil_usd"], effort=ligne["effort"])
-            reponse = sortie.get("structured_output") or json.loads(sortie.get("result") or "{}")
             u = sortie.get("usage", {})
             ligne.update(tokens_entree=u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
                          + u.get("cache_read_input_tokens", 0),
                          tokens_sortie=u.get("output_tokens", 0), cout_usd=sortie.get("total_cost_usd", ""),
                          modele=" ".join(sortie.get("modelUsage", {})))
+            # après le coût : une réponse hors schéma (possible avec 5.6) compte quand même dans le budget du jour
+            reponse = sortie.get("structured_output") or json.loads(sortie.get("result") or "{}")
+            if not reponse:
+                raise RuntimeError(f"réponse vide ou hors schéma ({sortie.get('subtype', '?')})")
         except Exception as e:
             ligne.update(decision="erreur", explication=str(e)[:300])
             print(f"[reveil] {profil} : {e}", file=sys.stderr)
