@@ -74,7 +74,8 @@ CHAMPS_POSITIONS = ["profil", "enveloppe", "ticker", "quantite", "cours_eur", "v
 CHAMPS_HISTO = ["date", "ticker", "cours_eur"]
 CHAMPS_REVEILS = ["date_heure", "profil", "evenements", "decision", "ordres_acceptes", "ordres_refuses",
                   "explication", "lecon", "tokens_entree", "tokens_sortie", "cout_usd", "duree_s", "mode", "previsions",
-                  "modele", "effort"]
+                  "modele", "effort", "relecture"]
+DELAI_REVEIL_S = 1080  # les trois appels d'un réveil réunis : bot.yml tue le passage à 20 minutes
 CHAMPS_NOTES = ["date", "ordre_id", "profil", "operation", "ticker"] + [f"note_{h}j" for h in compta.HORIZONS]
 
 TYPES = {
@@ -639,31 +640,53 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         for f in ACTUS.glob("*.md") if ACTUS.exists() else []:
             textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
         textes["part_pea"] = compta.part_pea(cfg["part_pea_pct"], profil)
-        prompt, autorises = reveil.construire_prompt(profil, evenements, compte, resume, ordres, cours,
-                                                     lire_csv(NOTES), textes, maintenant, univers_du_profil(profil))
+
+        def dossier(univers: list[str]) -> tuple[str, list[str]]:
+            return reveil.construire_prompt(profil, evenements, compte, resume, ordres, cours, lire_csv(NOTES), textes,
+                                            maintenant, univers)
+
+        prompt, autorises = dossier(univers_du_profil(profil))
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil,
                  "evenements": " | ".join(evenements)[:500], "ordres_acceptes": 0, "ordres_refuses": "", "mode": mode}
         reponse = None
+        en_plus: list[str] = []
+
+        def demander(texte: str, schema: dict | None = None, systeme: str | None = None) -> dict:
+            """Un appel, dans le budget et le temps qui restent au réveil ; tokens et coût s'ajoutent à la ligne."""
+            if mode == "complet":
+                modele, ligne["effort"] = cfg["reveils_modele"], cfg["reveils_effort"]
+                options = {"systeme": systeme or reveil.SYSTEME_OUTILS, "outils": RACINE}
+            else:
+                modele, ligne["effort"] = cfg["reveils_modele_econome"], "low"
+                options = {"systeme": systeme or reveil.SYSTEME}
+            reste = DELAI_REVEIL_S - (time.time() - debut)
+            if reste < 30:
+                raise RuntimeError("plus assez de temps dans ce passage")
+            sortie = appeler(texte, list(TYPES), modele, schema_reponse=schema, effort=ligne["effort"], delai_s=min(900, reste),
+                             budget_usd=max(0.01, cfg["reveils_budget_reveil_usd"] - ligne.get("cout_usd", 0)), **options)
+            u = sortie.get("usage", {})
+            ligne["tokens_entree"] = ligne.get("tokens_entree", 0) + sum(
+                u.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            ligne["tokens_sortie"] = ligne.get("tokens_sortie", 0) + u.get("output_tokens", 0)
+            ligne["cout_usd"] = round(ligne.get("cout_usd", 0) + (sortie.get("total_cost_usd") or 0), 6)
+            ligne["modele"] = " ".join(dict.fromkeys([*ligne.get("modele", "").split(), *sortie.get("modelUsage", {})]))
+            # après le coût : une réponse hors schéma (possible avec 5.6) compte quand même dans le budget du jour
+            rep = sortie.get("structured_output") or json.loads(sortie.get("result") or "{}")
+            if not rep:
+                raise RuntimeError(f"réponse vide ou hors schéma ({sortie.get('subtype', '?')})")
+            return rep
+
         try:
             if mode == "arret":
                 raise RuntimeError("réveils en arrêt (mode ou budget du jour)")
-            if mode == "complet":
-                ligne["effort"] = cfg["reveils_effort"]
-                sortie = appeler(prompt, list(TYPES), cfg["reveils_modele"], systeme=reveil.SYSTEME_OUTILS,
-                                 outils=RACINE, budget_usd=cfg["reveils_budget_reveil_usd"], effort=ligne["effort"])
-            else:
-                ligne["effort"] = "low"
-                sortie = appeler(prompt, list(TYPES), cfg["reveils_modele_econome"],
-                                 budget_usd=cfg["reveils_budget_reveil_usd"], effort=ligne["effort"])
-            u = sortie.get("usage", {})
-            ligne.update(tokens_entree=u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
-                         + u.get("cache_read_input_tokens", 0),
-                         tokens_sortie=u.get("output_tokens", 0), cout_usd=sortie.get("total_cost_usd", ""),
-                         modele=" ".join(sortie.get("modelUsage", {})))
-            # après le coût : une réponse hors schéma (possible avec 5.6) compte quand même dans le budget du jour
-            reponse = sortie.get("structured_output") or json.loads(sortie.get("result") or "{}")
-            if not reponse:
-                raise RuntimeError(f"réponse vide ou hors schéma ({sortie.get('subtype', '?')})")
+            reponse = demander(prompt)
+            if reponse.get("decision") == "ordres" and reponse.get("ordres"):
+                vendus = reveil.ventes_recentes(lire_csv(EXECUTIONS), profil, jour)
+                refus = reveil.valider(reponse, profil, compte, ordres, cours, autorises, set(TYPES), jour, maintenant,
+                                       vendus)[1]
+                proposes = sorted({str(o.get("ticker", "")).strip() for o in reponse["ordres"]} & set(autorises))
+                reponse, trace, en_plus = reveil.relire(dossier(proposes)[0], reponse, refus, list(TYPES), cours, demander)
+                ligne["relecture"] = json.dumps(trace, ensure_ascii=False)
         except Exception as e:
             ligne.update(decision="erreur", explication=str(e)[:300])
             print(f"[reveil] {profil} : {e}", file=sys.stderr)
@@ -686,7 +709,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 if acceptes:
                     ecrire_csv(ORDRES, CHAMPS_ORDRES, ordres + acceptes)
                 ligne.update(decision=reponse.get("decision", ""), ordres_acceptes=len(acceptes),
-                             ordres_refuses=" | ".join(refus)[:500],
+                             ordres_refuses=" | ".join(en_plus + refus)[:500],
                              explication=" ".join(str(reponse.get("explication", "")).split())[:500],
                              lecon=" ".join(str(reponse.get("lecon", "")).split())[:300],
                              previsions=json.dumps(reveil.previsions(reponse, acceptes), ensure_ascii=False))

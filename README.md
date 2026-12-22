@@ -26,6 +26,9 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
    (`data/carnets/`, ses notes des réveils précédents), et répond en JSON. Chaque ordre proposé est vérifié
    avant d'être ajouté (liquidité, position, titres de sa doctrine, pas de rachat d'un titre vendu depuis
    moins de 7 jours). Quotas : 2 par profil et par jour, 12 au total.
+   **Essaie, vérifie, corrige** : si l'agent propose des ordres, un relecteur neuf, qui ne voit que les ordres et le
+   dossier (pas les raisons), cherche à les démolir. L'agent répond une seule fois : il garde, réduit ou annule, sans
+   pouvoir ajouter un titre ni un montant. Tout est gardé dans la colonne `relecture` de `data/reveils.csv`.
    **Modes** (`reveils_mode`, ou `python bot.py --mode complet|econome|arret`) :
    - `complet` : l'agent enquête en lecture seule : recherche web, pages d'une liste de sites financiers,
      et `outils_mcp.py` (`societe` : chiffres d'un titre ; `filtre` : titres du projet selon des critères).

@@ -141,7 +141,7 @@ class TestModesEtRachat(unittest.TestCase):
         self.assertEqual(o[o.index("--tools") + 1], "WebSearch,WebFetch,Agent")
         self.assertNotIn("Bash", " ".join(o))
         lecteur = json.loads(o[o.index("--agents") + 1])["lecteur"]
-        self.assertEqual((lecteur["model"], sorted(lecteur["tools"])), ("haiku", ["WebFetch", "WebSearch"]))
+        self.assertEqual((lecteur["model"], sorted(lecteur["tools"])), ("claude-haiku-5-5", ["WebFetch", "WebSearch"]))
         self.assertIn("WebFetch(domain:sec.gov)", o)
 
 
@@ -173,6 +173,8 @@ class TestReveilComplet(unittest.TestCase):
         vu = {}
 
         def faux_claude(prompt, types, modele, **kw):
+            if kw["systeme"] == reveil.SYSTEME_CRITIQUE:
+                return {"structured_output": {"objections": [], "non_verifie": ""}}
             vu["prompt"], vu["kw"] = prompt, kw
             rep = {"decision": "ordres", "explication": "repli", "lecon": "patience", "carnet": "résultats le 27/01",
                    "ordres": [ordre_rep(), ordre_rep(ticker="NVDA")]}
@@ -188,7 +190,8 @@ class TestReveilComplet(unittest.TestCase):
         ordres = bot.lire_csv(self.tmp / "data" / "ordres.csv")
         self.assertEqual([o["ticker"] for o in ordres], ["AAPL"])
         journal = bot.lire_csv(self.tmp / "data" / "reveils.csv")
-        self.assertEqual(journal[0]["tokens_entree"], "3010")
+        self.assertEqual(journal[0]["tokens_entree"], "6020")  # NVDA refusé : décision + correction
+        self.assertIn("NVDA", json.loads(journal[0]["relecture"])["refus"][0])
         self.assertEqual(journal[0]["mode"], "complet")
         self.assertEqual(vu["kw"]["outils"], bot.RACINE)  # mode complet : outils donnés
         self.assertEqual(vu["kw"]["effort"], "high")
@@ -224,6 +227,59 @@ class TestReveilComplet(unittest.TestCase):
         self.assertEqual(ligne["decision"], "erreur")
         self.assertEqual(json.loads(json.dumps(ligne))["ordres_acceptes"], 0)
 
+
+
+class TestRelire(unittest.TestCase):
+    PROMPT = "fiche\n## Consigne\nréponds"
+    OBJECTION = {"ticker": "AAPL", "sujet": "risque", "gravite": "importante", "objection": "trop gros", "preuve": "25 %"}
+
+    def relire(self, critique, finale=None, refus=(), premiere=None):
+        self.appels = []
+
+        def demander(prompt, schema=None, systeme=None):
+            self.appels.append(prompt)
+            r = critique if systeme == reveil.SYSTEME_CRITIQUE else finale
+            if isinstance(r, Exception):
+                raise r
+            return r
+        premiere = premiere or {"decision": "ordres", "explication": "mon plaidoyer", "ordres": [ordre_rep(raison="secret")]}
+        return reveil.relire(self.PROMPT, premiere, list(refus), list(TYPES), {"AAPL": 190}, demander)
+
+    def test_sans_objection_un_seul_appel_de_plus(self):
+        rep, trace, _ = self.relire({"objections": [], "non_verifie": ""})
+        self.assertEqual((len(self.appels), rep["ordres"][0]["montant_eur"], trace["objections"]), (1, 100, []))
+
+    def test_le_relecteur_ne_voit_pas_les_raisons(self):
+        self.relire({"objections": [], "non_verifie": ""})
+        self.assertNotIn("secret", self.appels[0])
+        self.assertNotIn("plaidoyer", self.appels[0])
+        self.assertNotIn("Consigne", self.appels[0])
+
+    def test_l_agent_reduit_ou_annule(self):
+        critique = {"objections": [self.OBJECTION], "non_verifie": ""}
+        rep, trace, en_plus = self.relire(critique, {"decision": "ordres", "ordres": [ordre_rep(montant_eur=40)],
+                                                     "reponses": [{"ticker": "AAPL", "suite": "reduit", "pourquoi": "x"}]})
+        self.assertEqual((rep["ordres"][0]["montant_eur"], en_plus, len(self.appels)), (40, [], 2))
+        self.assertIn("trop gros", self.appels[1])
+        self.assertEqual((trace["propose"][0]["montant_eur"], trace["reponses"][0]["suite"]), (100, "reduit"))
+        self.assertEqual(self.relire(critique, {"decision": "rien", "ordres": []})[0]["ordres"], [])
+
+    def test_la_correction_ne_peut_pas_agrandir(self):
+        critique = {"objections": [self.OBJECTION], "non_verifie": ""}
+        for o in (ordre_rep(montant_eur=150), ordre_rep(ticker="NVDA"), ordre_rep(montant_eur=None, quantite=9),
+                  ordre_rep(type="VENTE_MARCHE", quantite=1)):
+            rep, _, en_plus = self.relire(critique, {"decision": "ordres", "ordres": [o]})
+            self.assertEqual((rep["ordres"], len(en_plus)), ([], 1), o)
+        rep, _, _ = self.relire(critique, {"decision": "ordres", "ordres": [ordre_rep(montant_eur=60)] * 2})
+        self.assertEqual(len(rep["ordres"]), 1)  # coupé en deux, le total reste celui qui a été relu
+
+    def test_pannes(self):
+        rep, trace, _ = self.relire(RuntimeError("quota"))
+        self.assertEqual((len(rep["ordres"]), trace["erreur"]), (1, "relecture : quota"))  # comme avant la relecture
+        rep, trace, _ = self.relire({"objections": [self.OBJECTION]}, RuntimeError("quota"))
+        self.assertEqual((rep["decision"], rep["ordres"]), ("erreur", []))  # contesté et sans réponse : rien ne passe
+        rep, _, _ = self.relire({"objections": []}, RuntimeError("quota"), refus=["NVDA : non autorisé"])
+        self.assertEqual(len(rep["ordres"]), 1)
 
 
 class TestReveilSynchrone(unittest.TestCase):
