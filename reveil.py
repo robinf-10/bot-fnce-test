@@ -234,7 +234,9 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "Au PEA, seulement les titres éligibles ; y vendre ne coûte aucun impôt : places-y de préférence ce que "
           "tu risques de vendre avec un gain. Une vente vise la poche où tu détiens le titre.",
           "Types : ACHAT_LIMITE (cours ≤ seuil), ACHAT_STOP (cours ≥ seuil), VENTE_LIMITE (cours ≥ seuil), "
-          "STOP_LOSS (cours ≤ seuil), ACHAT_MARCHE / VENTE_MARCHE (tout de suite, seuil null).",
+          "STOP_LOSS (cours ≤ seuil), ACHAT_MARCHE / VENTE_MARCHE (seuil null). "
+          "Un ordre passe seulement quand la Bourse du titre est ouverte (Europe 9h-17h30, États-Unis 15h30-22h, "
+          "heure de Paris) ; sinon il attend l'ouverture, au cours de ce moment-là.",
           "Achat : montant_eur (frais de 0,5 % en plus), la somme ne doit pas dépasser la liquidité libre. "
           "Vente : quantite, au plus ce que tu détiens. expire_le : AAAA-MM-JJ dans les 30 jours (null = 14 jours).",
           f"Pas de rachat d'un titre que tu as vendu depuis moins de {JOURS_SANS_RACHAT} jours.",

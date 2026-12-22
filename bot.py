@@ -24,6 +24,7 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import compta
 import reveil
@@ -240,7 +241,7 @@ def tickers_suivis(ordres: list[dict], autres: set[str] = frozenset()) -> list[s
 
 
 def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, dict]:
-    """Renvoie {ticker: {cours_eur, devise, cours_brut, cloture_veille_eur}} via Yahoo Finance.
+    """Renvoie {ticker: {cours_eur, devise, cours_brut, cloture_veille_eur, jour}} via Yahoo Finance.
 
     Un seul téléchargement groupé pour tous les cours (bougies journalières : la dernière
     est le cours du moment pendant la séance). La devise de chaque ticker est demandée
@@ -265,7 +266,7 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
     df = yf.download(tout, period="5d", interval="1d", progress=False,
                      auto_adjust=False, group_by="ticker", threads=True)
 
-    def deux_derniers(t: str) -> tuple[float, float | None] | None:
+    def deux_derniers(t: str) -> tuple[float, float | None, str] | None:
         try:
             serie = df[t]["Close"].dropna()
         except KeyError:
@@ -273,7 +274,7 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
         if serie.empty:
             return None
         veille = float(serie.iloc[-2]) if len(serie) > 1 else None
-        return float(serie.iloc[-1]), veille
+        return float(serie.iloc[-1]), veille, str(serie.index[-1])[:10]
 
     taux = {"EUR": 1.0}
     for d, paire in paires.items():
@@ -290,12 +291,13 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
             print(f"[cours] {t} : pas de cours", file=sys.stderr)
             continue
         facteur = taux[d] * (0.01 if brut_devise in ("GBp", "GBX") else 1.0)
-        dernier, veille = v
+        dernier, veille, jour = v
         resultats[t] = {
             "cours_eur": round(dernier * facteur, 6),
             "devise": brut_devise,
             "cours_brut": dernier,
             "cloture_veille_eur": round(veille * facteur, 6) if veille else None,
+            "jour": jour,
         }
     return resultats
 
@@ -351,11 +353,25 @@ def ecrire_actus(tickers: list[str], maintenant: datetime) -> None:
 
 # ---------- ordres ----------
 
+def bourse_ouverte(ticker: str, jour_cours: str | None, maintenant: datetime) -> bool:
+    """La Bourse du titre cote-t-elle en ce moment ? Un jour férié se voit au dernier cours, qui date d'avant.
+
+    shortcut: les demi-séances (24 et 31/12) sont vues ouvertes jusqu'au soir, à revoir si on ajoute un calendrier.
+    """
+    if ticker.endswith(("-EUR", "-USD")):  # crypto : jour et nuit
+        return True
+    fuseau, debut, fin = (("Europe/Paris", "09:00", "17:30") if "." in ticker  # .PA, .DE, .AS
+                          else ("America/New_York", "09:30", "16:00"))
+    la_bas = maintenant.astimezone(ZoneInfo(fuseau))
+    return jour_cours == la_bas.date().isoformat() and debut <= la_bas.strftime("%H:%M") < fin
+
+
 def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
-                   maintenant: datetime, comptes: dict | None = None) -> list[dict]:
+                   maintenant: datetime, comptes: dict | None = None, fermes: set[str] = frozenset()) -> list[dict]:
     """Met à jour le statut des ordres (en place) et renvoie les exécutions.
 
     Avec `comptes`, refuse un achat sans liquidité ou une vente sans position (jamais de solde négatif).
+    `fermes` : titres dont la Bourse est fermée, leurs ordres attendent (le backtest ne donne que des jours cotés).
     """
     executions = []
     aujourd_hui = maintenant.date()
@@ -371,7 +387,7 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
             o["statut"] = "erreur_type"
             continue
         info = cours.get(o["ticker"].strip())
-        if not info:
+        if not info or o["ticker"].strip() in fermes:
             continue
         seuil = nombre(o["seuil_eur"])
         prix = info["cours_eur"]
@@ -392,6 +408,10 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
         if comptes is not None:
             erreur = compta.verifier_ordre(comptes, o["profil"], operation, o["ticker"].strip(),
                                            quantite, montant + frais, enveloppe)
+            if erreur == "erreur_liquidite" and any(
+                    v["profil"] == o["profil"] and v["type"] == "VENTE_MARCHE" and v["statut"] == "ouvert"
+                    and v["ticker"].strip() in fermes for v in ordres):
+                continue  # l'argent viendra d'une vente qui attend l'ouverture d'une autre Bourse
             if erreur:
                 o["statut"] = erreur
                 continue
@@ -742,9 +762,12 @@ def passage(cfg: dict, sync: bool) -> None:
         if "stops" in strat and profil in comptes and not strategies.valider(strat):
             ordres += strategies.ordres_stops(profil, strat["stops"], comptes[profil], historiques, ordres,
                                               prix_actuels, jour)
-    if jour.weekday() < 5 and maintenant.strftime("%H:%M") >= cfg["heure_strategies"]:
+    # Paris fermé (férié) : les ordres du jour expireraient sans être passés, les règles attendent le lendemain
+    paris_cote = cours.get(cfg["ticker_reference"], {}).get("jour") == jour.isoformat()
+    if paris_cote and jour.weekday() < 5 and maintenant.strftime("%H:%M") >= cfg["heure_strategies"]:
         ordres += ordres_des_bots(strats, comptes, cours, jour, cfg, etat, executions=historiques)
-    executions = traiter_ordres(ordres, cours, cfg["frais_pct"], maintenant, comptes)
+    fermes = {t for t, i in cours.items() if not bourse_ouverte(t, i["jour"], maintenant)}
+    executions = traiter_ordres(ordres, cours, cfg["frais_pct"], maintenant, comptes, fermes)
     deja = set(etat.get("alertes_envoyees", []))
     alertes = detecter_alertes(cours, cfg["seuil_alerte_pct"], deja, maintenant)
     etat["alertes_envoyees"] = sorted(c for c in deja if c.startswith(jour.isoformat()))

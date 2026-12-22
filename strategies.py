@@ -207,7 +207,10 @@ def ordres_du_jour(profil: str, strat: dict, compte: dict, cours: dict[str, floa
 # ---------- momentum ----------
 
 def premier_jour_ouvre(jour: date) -> bool:
-    return jour.weekday() < 5 and all(date(jour.year, jour.month, d).weekday() >= 5 for d in range(1, jour.day))
+    # shortcut: seuls le 1er janvier et le 1er mai comptent comme fériés, à revoir si Pâques tombe un 1er du mois (2029)
+    def ouvre(d: date) -> bool:
+        return d.weekday() < 5 and (d.month, d.day) not in ((1, 1), (5, 1))
+    return ouvre(jour) and not any(ouvre(jour.replace(day=d)) for d in range(1, jour.day))
 
 
 def classer(univers: list[str], closes: dict[str, list[float]], garder: int,

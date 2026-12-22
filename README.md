@@ -56,7 +56,7 @@ résultats. Ce repo ne garde que ce qui fait tourner le bot.
 | `ACHAT_STOP` | Achat | cours ≥ seuil |
 | `VENTE_LIMITE` | Vente | cours ≥ seuil |
 | `STOP_LOSS` | Vente | cours ≤ seuil |
-| `ACHAT_MARCHE` / `VENTE_MARCHE` | Achat / Vente | au passage suivant |
+| `ACHAT_MARCHE` / `VENTE_MARCHE` | Achat / Vente | au passage suivant où la Bourse du titre est ouverte |
 
 Colonnes de `data/ordres.csv` :
 `id, cree_le, profil, type, ticker, quantite, montant_eur, seuil_eur, expire_le, statut, raison, enveloppe`.

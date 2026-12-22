@@ -1,10 +1,11 @@
 import sys
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bot  # noqa: E402
+import compta  # noqa: E402
 
 MAINTENANT = datetime(2026, 12, 18, 15, 30)
 
@@ -62,6 +63,38 @@ class TestOrdres(unittest.TestCase):
     def test_seuil_virgule(self):
         o = [ordre(seuil_eur="80 000,5")]
         self.assertEqual(len(self.run_ordres(o, 80000)), 1)
+
+
+class TestBourseFermee(unittest.TestCase):
+    def ouverte(self, ticker, jour_cours, quand):
+        return bot.bourse_ouverte(ticker, jour_cours, datetime.fromisoformat(quand))
+
+    def test_horaires(self):
+        for ticker, jour, quand, attendu in [
+            ("VTV", "2026-12-18", "2026-12-21T09:35+01:00", False),    # matin à Paris : dernier cours de vendredi
+            ("VTV", "2026-12-21", "2026-12-21T15:45+01:00", True),
+            ("SOXX", "2026-12-21", "2026-12-21T22:33+01:00", False),   # après la clôture
+            ("VTV", "2027-03-15", "2027-03-15T14:45+01:00", True),     # New York passe à l'heure d'été avant Paris
+            ("BRK-B", "2026-12-21", "2026-12-21T21:33+01:00", True),
+            ("DCAM.PA", "2026-12-21", "2026-12-21T09:35+01:00", True),
+            ("DCAM.PA", "2026-12-21", "2026-12-21T17:30+01:00", False),
+            ("DCAM.PA", "2026-12-31", "2027-01-01T10:00+01:00", False),  # férié
+            ("DCAM.PA", None, "2026-12-21T10:00+01:00", False),
+            ("BTC-EUR", "2026-12-20", "2026-12-20T03:00+01:00", True)]:
+            with self.subTest(ticker=ticker, quand=quand):
+                self.assertEqual(self.ouverte(ticker, jour, quand), attendu)
+
+    def test_achat_attend_la_vente_qui_le_finance(self):
+        comptes = compta.calculer_comptes(["5 Momentum"], [{"date": "2026-12-18", "montant_eur": "100"}], [
+            {"date_heure": "2026-12-18T16:00:00", "ordre_id": "0", "profil": "5 Momentum", "operation": "Achat", "ticker": "VTV",
+             "quantite": "1", "cours_eur": "99", "montant_eur": "99", "frais_eur": "0.5", "enveloppe": "CTO"}], date(2026, 12, 21))
+        ordres = [ordre(id="v", type="VENTE_MARCHE", ticker="VTV", quantite="1", montant_eur="", seuil_eur=""),
+                  ordre(id="a", type="ACHAT_MARCHE", ticker="DCAM.PA", montant_eur="50", seuil_eur="", expire_le="2026-12-18")]
+        cours = {"VTV": {"cours_eur": 101}, "DCAM.PA": {"cours_eur": 6}}
+        self.assertEqual(bot.traiter_ordres(ordres, cours, 0.5, MAINTENANT, comptes, {"VTV"}), [])
+        self.assertEqual([o["statut"] for o in ordres], ["ouvert", "ouvert"])
+        ex = bot.traiter_ordres(ordres, cours, 0.5, MAINTENANT, comptes)
+        self.assertEqual([(e["ticker"], e["cours_eur"]) for e in ex], [("VTV", 101), ("DCAM.PA", 6)])
 
 
 class TestAlertes(unittest.TestCase):

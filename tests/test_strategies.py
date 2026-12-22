@@ -211,6 +211,8 @@ class TestMomentum(unittest.TestCase):
         self.assertTrue(strategies.premier_jour_ouvre(date(2027, 2, 1)))   # lundi 1er
         self.assertTrue(strategies.premier_jour_ouvre(date(2027, 5, 3)))   # le 1er mai 2027 est un samedi
         self.assertFalse(strategies.premier_jour_ouvre(date(2027, 2, 2)))
+        self.assertFalse(strategies.premier_jour_ouvre(date(2027, 1, 1)))  # vendredi férié
+        self.assertTrue(strategies.premier_jour_ouvre(date(2027, 1, 4)))
 
     def test_classement_garde_les_meilleurs(self):
         top = strategies.classer(["A", "B", "C"], self.histo(None), 2)
