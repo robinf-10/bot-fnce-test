@@ -6,7 +6,7 @@ puis journalise la consommation dans data/reveils.csv.
 
 Trois modes (config `reveils_mode`, ou dégradés seuls quand la dépense du jour dépasse le budget) :
 - complet : l'agent enquête avec des outils en lecture seule (recherche web, pages de sites financiers,
-  outils de bourse `societe` et `filtre`), sans terminal ni écriture ;
+  outils de bourse `societe`, `filtre` et `actualites`), sans terminal ni écriture ;
 - econome : sans outils, petit modèle ; arret : aucun réveil.
 
 Essaie, vérifie, corrige (`relire`) : quand l'agent propose des ordres, le code les contrôle, puis un relecteur neuf
@@ -48,7 +48,7 @@ SYSTEME = (
 SYSTEME_OUTILS = (
     "Tu décides pour un portefeuille FICTIF d'entraînement : aucun argent réel, aucun conseil réel. "
     "Tu suis la doctrine de ta fiche. Avant tout achat, tu enquêtes : ouvre le dossier du titre avec `societe` (le bot refuse "
-    "sinon l'achat), et compare-le à une autre option. Tu as aussi `filtre`, la recherche web et des pages de sites "
+    "sinon l'achat), et compare-le à une autre option. Tu as aussi `filtre`, `actualites` (les titres du soir de tout le marché : clients, fournisseurs, concurrents, thèmes), la recherche web et des pages de sites "
     "financiers : quelques appels ciblés, pas une exploration. "
     "Pour lire des pages ou chercher sur le web, confie la lecture au sous-agent `lecteur` (outil Agent), "
     "qui te rend un résumé : garde ton propre raisonnement pour la décision. "
@@ -311,7 +311,7 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "La fréquence passée d'un titre est ton point de départ pour prevision_3m_pct : t'en écarter demande un fait."]
     if textes.get("outils"):
         l += ["", "Tu as des outils : `societe` (dossier complet d'un titre), `filtre` (titres connus du projet selon des "
-                  "critères), recherche web, lecture de pages de sites financiers. **Un achat est refusé si tu n'as pas ouvert "
+                  "critères), `actualites` (un mot ou une société dans les titres du soir de 600 sociétés), recherche web, lecture de pages de sites financiers. **Un achat est refusé si tu n'as pas ouvert "
                   "le dossier du titre avec `societe`.** Pour ne rien faire ou vendre, utilise-les seulement si ça change ta "
                   "décision. Les dates de résultats sont déjà comptées en jours : ne recalcule pas."]
     else:
@@ -513,7 +513,7 @@ def options_outils(racine: Path, enquete: str = "") -> list[str]:
                                  "env": {"BOT_ENQUETE": enquete}}}}
     return ["--tools", "WebSearch,WebFetch,Agent", "--mcp-config", json.dumps(mcp), "--agents", json.dumps(AGENTS),
             "--allowedTools", "WebSearch", *[f"WebFetch(domain:{h})" for d in SITES for h in (d, f"www.{d}")],
-            "mcp__bourse__societe", "mcp__bourse__filtre", "Agent"]
+            "mcp__bourse__societe", "mcp__bourse__filtre", "mcp__bourse__actualites", "Agent"]
 
 
 def appeler_claude(prompt: str, types: list[str], modele: str, systeme: str = SYSTEME,

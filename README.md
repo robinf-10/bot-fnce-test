@@ -36,7 +36,8 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
    **Modes** (`reveils_mode`, ou `python bot.py --mode complet|econome|arret`) :
    - `complet` : l'agent enquête en lecture seule : recherche web, pages d'une liste de sites financiers,
      et `outils_mcp.py` (`societe` : dossier d'un titre, écrit par `dossiers.py` : valorisation, cours
-     passés, fréquence de réussite, comptes annuels de la SEC avec leur date de dépôt ; `filtre` : titres du projet selon des critères).
+     passés, fréquence de réussite, comptes annuels de la SEC avec leur date de dépôt ; `filtre` : titres du projet selon des critères ;
+     `actualites` : un mot ou une société dans les titres du soir de tout le marché).
      Ni terminal, ni écriture de fichier.
    - `econome` : sans outils, petit modèle (`reveils_modele_econome`) ; `arret` : aucun réveil.
    - Garde-fou : au-delà de `reveils_budget_jour_usd` dépensés dans la journée, passage en `econome` ;

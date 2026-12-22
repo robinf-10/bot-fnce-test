@@ -1,8 +1,12 @@
+import json
 import sys
+import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bot  # noqa: E402
 import outils_mcp  # noqa: E402
 
 
@@ -11,7 +15,7 @@ class TestOutilsMcp(unittest.TestCase):
         r = outils_mcp.repondre({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "x"}})
         self.assertEqual(r["result"]["serverInfo"]["name"], "bourse")
         noms = [o["name"] for o in outils_mcp.repondre({"id": 2, "method": "tools/list"})["result"]["tools"]]
-        self.assertEqual(noms, ["societe", "filtre"])
+        self.assertEqual(noms, ["societe", "actualites", "filtre"])
         self.assertIsNone(outils_mcp.repondre({"method": "notifications/initialized"}))
         r = outils_mcp.repondre({"id": 3, "method": "tools/call", "params": {"name": "inconnu", "arguments": {}}})
         self.assertIn("Outil inconnu", r["result"]["content"][0]["text"])
@@ -22,6 +26,37 @@ class TestOutilsMcp(unittest.TestCase):
                   "C": {}}
         self.assertEqual([t for t, _ in outils_mcp.appliquer_filtre(lignes, {"sous_plus_haut_min": 20})], ["A"])
         self.assertEqual([t for t, _ in outils_mcp.appliquer_filtre(lignes, {"tri": "volatilite"})], ["B", "A"])
+
+    def test_actualites_de_tout_le_marche(self):
+        """La récolte du soir, puis la recherche : par ticker, par nom, par thème."""
+        art = lambda titre: {"content": {"title": titre, "pubDate": "2026-12-22T10:00:00Z", "provider": {"displayName": "S"},
+                                         "canonicalUrl": {"url": "https://exemple.test/" + titre[:3]}}}
+        news = {"AAA": [art("Alpha wins a chip contract")], "BBB": [art("Beta hit by export controls")], "CCC": []}
+
+        def lire(t):
+            if t == "DDD":
+                raise OSError
+            return news[t]
+        avant = bot.DONNEES, bot.ACTUS, outils_mcp.DONNEES
+        with tempfile.TemporaryDirectory() as d:
+            racine = Path(d)
+            (racine / "data" / "actus").mkdir(parents=True)
+            (racine / "tableau").mkdir()
+            (racine / "tableau" / "carte.json").write_text(json.dumps({"titres": {t: {"n": n} for t, n in (
+                ("AAA", "Alpha Corp"), ("BBB", "Beta Inc"), ("CCC", "C"), ("DDD", "D"), ("MU", "Micron"))}}))
+            (racine / "data" / "actus" / "MU.md").write_text("- 2026-12-21 · S · Micron and export controls <https://x.test>\n- Volume <b>\n")
+            bot.DONNEES, bot.ACTUS, outils_mcp.DONNEES = racine, racine / "data" / "actus", racine
+            try:
+                bot.ecrire_actus_marche({"MU"}, datetime(2026, 12, 22, 22, tzinfo=timezone.utc), lire)
+                self.assertEqual(set(json.loads((bot.ACTUS / "_tous.json").read_text())), {"AAA", "BBB"})
+                self.assertEqual(outils_mcp.actualites("export controls").count("\n- "), 2)
+                self.assertIn("Alpha wins", outils_mcp.actualites("aaa"))
+                self.assertIn("Beta hit", outils_mcp.actualites("Beta"))
+                self.assertIn("Aucun titre", outils_mcp.actualites("tariffs"))
+                bot.ecrire_actus_marche(set(), datetime(2026, 12, 22, 22, tzinfo=timezone.utc), lambda t: 1 / 0)
+                self.assertTrue((bot.ACTUS / "_tous.json").exists())  # Yahoo en panne : on garde la veille
+            finally:
+                bot.DONNEES, bot.ACTUS, outils_mcp.DONNEES = avant
 
     def test_tickers_des_strategies(self):
         x = {"5 Momentum": {"univers": ["SPY", "QQQ"], "socle": {"DCAM.PA": 0.2}},
