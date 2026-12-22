@@ -10,6 +10,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: write  # relancer la course suivante (étape Relance)
 concurrency:
   group: bot
   cancel-in-progress: false
@@ -41,7 +42,7 @@ jobs:
       - run: pip install --quiet -r requirements.txt
       - name: Claude Code (réveils d'agent)
         if: env.A_JETON_CLAUDE == 'true'
-        run: npm install -g --silent @anthropic-ai/claude-code@2.1.352
+        run: npm install -g --silent @anthropic-ai/claude-code@2.1.354
       - name: Passage
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -69,3 +70,10 @@ jobs:
             [ "$suivant" -gt "$maintenant" ] && sleep $(( suivant - maintenant ))
           done
           exit $(( echecs > 0 ))  # un passage raté n'arrête pas les suivants, mais la course finit en rouge
+      # le cron de GitHub peut tarder plus d'une heure : la course suivante est demandée tout de suite.
+      # Elle attend la fin de celle-ci (concurrency) ; le cron reste en secours.
+      - name: Relance
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run bot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"

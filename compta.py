@@ -6,8 +6,9 @@ Le bilan du soir note chaque décision contre la Référence MSCI World.
 
 Deux poches par profil (depuis le 19/12/2026) : le compte-titres (CTO, clés `liquidite` et `positions` du compte)
 et le PEA (`pea`), qui reçoit `part_pea_pct` de chaque versement daté d'après `pea_depuis`. Une vente avec
-plus-value en CTO retire tout de suite l'impôt (flat tax) de la liquidité, sur le cumul de l'année (gains moins
-pertes) : une perte plus tard dans l'année rend l'impôt payé en trop ; une perte restante se reporte 10 ans.
+plus-value en CTO compte l'impôt (flat tax) sur le cumul de l'année (gains moins pertes ; une perte restante se
+reporte 10 ans) ; l'impôt d'une année ne sort de la liquidité qu'au 15/09 de l'année suivante (solde de l'impôt
+sur le revenu), comme dans la vraie vie : `impots` est l'impôt dû, `impots_payes` ce qui est déjà sorti.
 Rien n'est retiré en PEA (les comptes valent « sans rien retirer »). Les dividendes ne sont pas versés par le bot.
 """
 
@@ -19,6 +20,7 @@ import fiscalite
 
 TAUX_CTO = fiscalite.TAUX["pfu"]
 ANNEES_REPORT = 10
+PAIEMENT_IMPOT = (9, 15)  # l'impôt d'une année est prélevé vers la mi-septembre de l'année suivante
 HORIZONS = (1, 7, 30, 90, 180, 365)  # jours calendaires ; les longs comptent le plus pour des doctrines de long terme
 
 
@@ -60,6 +62,10 @@ def calculer_comptes(profils: list[str], versements: list[dict], executions: lis
             continue  # profil inconnu : signalé par verifier_ordre, pas compté
         _appliquer_une(c, e)
     for c in comptes.values():
+        for an, m in c.get("impots_par_an", {}).items():
+            if jour >= date(an + 1, *PAIEMENT_IMPOT):
+                c["liquidite"] -= m
+                c["impots_payes"] = round(c.get("impots_payes", 0.0) + m, 2)
         for q in (c, c["pea"]):
             q["liquidite"] = round(q["liquidite"], 2)
             q["positions"] = {t: x for t, x in q["positions"].items() if abs(x["quantite"]) > 1e-9}
@@ -105,10 +111,12 @@ def _appliquer_une(c: dict, e: dict) -> None:
     pos["quantite"] -= q
     pos["investi"] -= montant - frais
     pos["cout"] -= cout
-    if q_poche is c:  # vente en compte-titres : impôt tout de suite
-        impot = _impot_cto(c, int(e["date_heure"][:4]), montant - frais - cout)
+    if q_poche is c:  # vente en compte-titres : impôt dû, payé en septembre suivant (calculer_comptes)
+        an = int(e["date_heure"][:4])
+        impot = _impot_cto(c, an, montant - frais - cout)
         if impot:
-            c["liquidite"] -= impot
+            par_an = c.setdefault("impots_par_an", {})
+            par_an[an] = round(par_an.get(an, 0.0) + impot, 2)
             c["impots"] = round(c.get("impots", 0.0) + impot, 2)
             c.setdefault("impots_ordres", {})[e["ordre_id"]] = impot
 

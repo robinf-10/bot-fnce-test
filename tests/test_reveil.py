@@ -57,6 +57,21 @@ class TestQuotas(unittest.TestCase):
         journal = {"jour": "2026-12-20", "par_profil": {"2 Value": ["x", "y"]}}
         self.assertEqual(reveil.prochain({"2 Value": ["e"]}, journal, MAINTENANT, CFG), "2 Value")
 
+    def test_reveil_de_depart_passe_en_premier(self):
+        journal = {"jour": "2026-12-21", "par_profil": {"2 Value": ["2026-12-21T09:00:00"]}}
+        file = {"2 Value": ["alerte"], "9 Tech & IA": [reveil.DEMARRAGE]}
+        self.assertEqual(reveil.prochain(file, journal, MAINTENANT, CFG), "9 Tech & IA")
+
+
+class TestAppel(unittest.TestCase):
+    def test_modele_et_effort_transmis(self):
+        fini = mock.Mock(returncode=0, stdout='{"result": "{}"}')
+        with mock.patch("reveil.subprocess.run", return_value=fini) as run:
+            reveil.appeler_claude("p", ["ACHAT_MARCHE"], "claude-sonnet-5-6", effort="high")
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--model") + 1], "claude-sonnet-5-6")
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+
 
 class TestValider(unittest.TestCase):
     def run_v(self, ordres_rep, c=None, ouverts=()):
@@ -171,6 +186,7 @@ class TestReveilComplet(unittest.TestCase):
         self.assertEqual(journal[0]["tokens_entree"], "3010")
         self.assertEqual(journal[0]["mode"], "complet")
         self.assertEqual(vu["kw"]["outils"], bot.RACINE)  # mode complet : outils donnés
+        self.assertEqual(vu["kw"]["effort"], "high")
         self.assertIn("résultats le 27/01", bot.carnet("2 Value").read_text())
         bot.faire_reveil("2 Value", ["x"], cfg, False, faux_claude)
         self.assertIn("Ton carnet", vu["prompt"])  # relu au réveil suivant
@@ -189,7 +205,8 @@ class TestReveilComplet(unittest.TestCase):
         bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 2 $ : encore complet
         self.assertIn("outils", vu["kw"])
         ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 4 $ ≥ 3 : économe, sans outils
-        self.assertEqual((ligne["mode"], vu["modele"], "outils" in vu["kw"]), ("econome", "haiku", False))
+        self.assertEqual((ligne["mode"], vu["modele"], "outils" in vu["kw"]), ("econome", "claude-haiku-5-5", False))
+        self.assertEqual((vu["kw"]["effort"], ligne["effort"]), ("low", "low"))
         ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 6 $ ≥ 2 × 3 : arrêt, pas d'appel
         self.assertEqual((ligne["mode"], ligne["decision"]), ("arret", "erreur"))
 

@@ -1,8 +1,9 @@
 """Ce qu'il resterait après impôts, en PEA ou en compte-titres (argent FICTIF, recherche uniquement).
 
 Repart du journal d'exécutions d'un backtest (`backtest.simuler`), sans le modifier :
-- compte-titres (CTO) : prélèvement forfaitaire unique (PFU) sur les plus-values à chaque vente (prix moyen
-  pondéré d'achat, pertes reportables 10 ans) et sur les dividendes chaque année ; l'impôt payé ne fructifie plus ;
+- compte-titres (CTO) : prélèvement forfaitaire unique (PFU) sur les plus-values de l'année (prix moyen
+  pondéré d'achat, pertes reportables 10 ans) et sur les dividendes ; payé le 15/09 de l'année suivante,
+  il ne fructifie plus ensuite ;
 - PEA : rien pendant la vie du plan ; à la sortie après 5 ans, prélèvements sociaux sur le gain total
   (avant 5 ans : PFU). Seuls les titres éligibles peuvent y être logés.
 Hypothèses simplifiées : sortie totale à la fin, plafond du PEA ignoré, dividendes estimés par le rendement
@@ -14,6 +15,7 @@ Sorties : <données>/tableau/fiscalite.json et <données>/backtests/<date>/fisca
 
 from __future__ import annotations
 
+import bisect
 import json
 from datetime import date
 
@@ -50,7 +52,6 @@ def net_apres_impots(sim: dict, cours, rendements, enveloppe: str, taux: dict = 
     indice = [1.0]
     for i in range(1, len(valeurs)):
         indice.append(indice[-1] * ((valeurs[i] - flux[i]) / valeurs[i - 1] if valeurs[i - 1] > 0 else 1.0))
-    pos_jour = {d: i for i, d in enumerate(dates)}
 
     qte, pmp = {}, {}
     gains_par_an: dict[int, float] = {}
@@ -90,9 +91,10 @@ def net_apres_impots(sim: dict, cours, rendements, enveloppe: str, taux: dict = 
                 g -= use
                 reports[k] = (a, p - use)
             impot = taux["pfu"] * (g + div_par_an.get(an, 0))
-            fin_an = max((d for d in dates if d.year == an), default=dates[-1])
+            # payé au 15/09 de l'année suivante ; si la période finit avant, il part avec l'impôt de sortie
+            paye = min(bisect.bisect_left(dates, date(an + 1, 9, 15)), len(dates) - 1)
             impots += impot
-            cout_total += impot * indice[-1] / indice[pos_jour[fin_an]]
+            cout_total += impot * indice[-1] / indice[paye]
         latent = sum(q * _dernier(cours, t) - q * pmp.get(t, 0) for t, q in qte.items() if q > 1e-9)
         reste_pertes = sum(p for _, p in reports)
         sortie = taux["pfu"] * max(0.0, latent - reste_pertes)

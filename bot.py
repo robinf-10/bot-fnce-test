@@ -72,7 +72,8 @@ CHAMPS_COMPTES = ["profil", "verse_eur", "liquidite_eur", "positions_eur", "tota
 CHAMPS_POSITIONS = ["profil", "enveloppe", "ticker", "quantite", "cours_eur", "valeur_eur", "investi_net_eur", "plus_value_eur"]
 CHAMPS_HISTO = ["date", "ticker", "cours_eur"]
 CHAMPS_REVEILS = ["date_heure", "profil", "evenements", "decision", "ordres_acceptes", "ordres_refuses",
-                  "explication", "lecon", "tokens_entree", "tokens_sortie", "cout_usd", "duree_s", "mode", "previsions"]
+                  "explication", "lecon", "tokens_entree", "tokens_sortie", "cout_usd", "duree_s", "mode", "previsions",
+                  "modele", "effort"]
 CHAMPS_NOTES = ["date", "ordre_id", "profil", "operation", "ticker"] + [f"note_{h}j" for h in compta.HORIZONS]
 
 TYPES = {
@@ -98,9 +99,10 @@ CONFIG_DEFAUT = {
     "reveils_max_par_profil": 2,
     "reveils_max_par_jour": 12,
     "reveils_minutes_entre": 60,
-    "reveils_modele": "sonnet",
+    "reveils_modele": "claude-sonnet-5-6",  # identifiant exact : un alias changerait de modèle sans prévenir
+    "reveils_effort": "high",  # 5.6 : medium par défaut ; en économe, low
     "reveils_mode": "complet",  # complet (outils) | econome (sans outils, petit modèle) | arret
-    "reveils_modele_econome": "haiku",
+    "reveils_modele_econome": "claude-haiku-5-5",
     "reveils_budget_jour_usd": 3.0,  # au-delà : econome ; au double : arret jusqu'au lendemain
     "reveils_budget_reveil_usd": 0.75,
     "reveils_econome_semaine": "08:00-19:00",
@@ -529,8 +531,7 @@ def ordre_pea_du_bot(profil: str, compte: dict, jour: date, cfg: dict) -> list[d
 A_REVEILLER: list[tuple[str, list[str]]] = []
 
 
-DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Investis ta "
-             "liquidité selon ta doctrine (ou garde-la, si ta doctrine le justifie).")
+DEMARRAGE = reveil.DEMARRAGE
 
 
 def file_du_jour(etat: dict, maintenant: datetime, cfg: dict, agents: list[str]) -> dict[str, list[str]]:
@@ -627,16 +628,19 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             if mode == "arret":
                 raise RuntimeError("réveils en arrêt (mode ou budget du jour)")
             if mode == "complet":
+                ligne["effort"] = cfg["reveils_effort"]
                 sortie = appeler(prompt, list(TYPES), cfg["reveils_modele"], systeme=reveil.SYSTEME_OUTILS,
-                                 outils=RACINE, budget_usd=cfg["reveils_budget_reveil_usd"])
+                                 outils=RACINE, budget_usd=cfg["reveils_budget_reveil_usd"], effort=ligne["effort"])
             else:
+                ligne["effort"] = "low"
                 sortie = appeler(prompt, list(TYPES), cfg["reveils_modele_econome"],
-                                 budget_usd=cfg["reveils_budget_reveil_usd"])
+                                 budget_usd=cfg["reveils_budget_reveil_usd"], effort=ligne["effort"])
             reponse = sortie.get("structured_output") or json.loads(sortie.get("result") or "{}")
             u = sortie.get("usage", {})
             ligne.update(tokens_entree=u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
                          + u.get("cache_read_input_tokens", 0),
-                         tokens_sortie=u.get("output_tokens", 0), cout_usd=sortie.get("total_cost_usd", ""))
+                         tokens_sortie=u.get("output_tokens", 0), cout_usd=sortie.get("total_cost_usd", ""),
+                         modele=" ".join(sortie.get("modelUsage", {})))
         except Exception as e:
             ligne.update(decision="erreur", explication=str(e)[:300])
             print(f"[reveil] {profil} : {e}", file=sys.stderr)

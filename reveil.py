@@ -27,6 +27,8 @@ MAX_ORDRES = 3
 FRAIS = 1.005
 JOURS_SANS_RACHAT = 7  # calendaires (5 jours ouvrés) : pas de vente le matin et rachat le soir
 MODES = ("complet", "econome", "arret")
+DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Investis ta "
+             "liquidité selon ta doctrine (ou garde-la, si ta doctrine le justifie).")
 # Lecture de pages limitée à ces sites : une page piégée ne peut pas faire sortir les données ailleurs
 SITES = ("finance.yahoo.com", "sec.gov", "ecb.europa.eu", "federalreserve.gov", "marketwatch.com", "cnbc.com",
          "reuters.com", "lesechos.fr", "boursorama.com", "zonebourse.com", "investing.com", "wikipedia.org",
@@ -126,7 +128,8 @@ def prochain(file: dict[str, list[str]], journal: dict, maintenant: datetime, cf
     faits = journal["par_profil"]
     if sum(len(v) for v in faits.values()) >= cfg["reveils_max_par_jour"]:
         return None
-    for profil in sorted(file):
+    # le réveil de départ d'abord : un profil qui attend le sien passe avant un deuxième réveil d'un autre
+    for profil in sorted(file, key=lambda p: (not any(DEMARRAGE in e for e in file[p]), p)):
         passes = faits.get(profil, [])
         if len(passes) >= cfg["reveils_max_par_profil"]:
             continue
@@ -197,8 +200,9 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
     l += [
          f"## Situation au {maintenant:%Y-%m-%d %H:%M}", "",
          f"- Compte-titres (CTO) : liquidité {compte['liquidite']:.2f} € ; achats déjà réservés : {reserve:.2f} € ; "
-         f"**liquidité libre CTO : {compte['liquidite'] - reserve:.2f} €** ; impôts déjà payés : "
-         f"{compte.get('impots', 0):.2f} €",
+         f"**liquidité libre CTO : {compte['liquidite'] - reserve:.2f} €** ; impôt sur les plus-values dû : "
+         f"{compte.get('impots', 0):.2f} €, dont {compte.get('impots_payes', 0):.2f} € déjà payés (le reste sortira "
+         f"de la liquidité CTO le 15/09 de l'année qui suit la vente : garde-le de côté)",
          f"- PEA : liquidité {pea['liquidite']:.2f} € ; achats déjà réservés : {reserve_pea:.2f} € ; "
          f"**liquidité libre PEA : {pea['liquidite'] - reserve_pea:.2f} €** ; "
          f"{textes.get('part_pea', 0):g} % de chaque versement mensuel arrive ici (part fixée en séance)",
@@ -353,7 +357,7 @@ def options_outils(racine: Path) -> list[str]:
 
 def appeler_claude(prompt: str, types: list[str], modele: str, systeme: str = SYSTEME,
                    schema_reponse: dict | None = None, outils: Path | None = None,
-                   budget_usd: float | None = None) -> dict:
+                   budget_usd: float | None = None, effort: str | None = None) -> dict:
     """Appel non interactif, sans réglages utilisateur ; outils seulement si `outils` (racine du code) est donné."""
     cmd = ["claude", "-p", *(options_outils(outils) if outils else ["--tools", ""]), "--model", modele,
            "--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
@@ -361,6 +365,8 @@ def appeler_claude(prompt: str, types: list[str], modele: str, systeme: str = SY
            "--json-schema", json.dumps(schema_reponse or schema(types))]
     if budget_usd:
         cmd += ["--max-budget-usd", str(budget_usd)]
+    if effort:
+        cmd += ["--effort", effort]
     r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=900 if outils else 600)
     if r.returncode != 0:
         raise RuntimeError(f"claude a échoué ({r.returncode}) : {r.stderr.strip()[:300]}")

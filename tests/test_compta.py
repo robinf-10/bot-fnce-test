@@ -20,9 +20,12 @@ class TestComptes(unittest.TestCase):
     def test_versements_et_achat_vente(self):
         execs = [ex(), ex(op="Vente", q="0.25", cours="700", montant="175", frais="0.88")]
         c = compta.calculer_comptes(["1 Passif", "2 Value"], VERSEMENTS, execs, date(2026, 12, 31))
-        # 400 − (300 + 1,5) + (175 − 0,88) − 31,4 % × (174,12 − 150,75) d'impôt
-        self.assertAlmostEqual(c["1 Passif"]["liquidite"], 265.28)
+        # 400 − (300 + 1,5) + (175 − 0,88) ; 31,4 % × (174,12 − 150,75) d'impôt dû, payé le 15/09/2027
+        self.assertAlmostEqual(c["1 Passif"]["liquidite"], 272.62)
         self.assertAlmostEqual(c["1 Passif"]["impots"], 7.34)
+        for jour, liquidite in ((date(2027, 9, 14), 372.62), (date(2027, 9, 15), 365.28)):  # + versement de janvier
+            self.assertAlmostEqual(compta.calculer_comptes(["1 Passif"], VERSEMENTS, execs, jour)
+                                   ["1 Passif"]["liquidite"], liquidite)
         self.assertAlmostEqual(c["1 Passif"]["positions"]["CW8.PA"]["quantite"], 0.25)
         self.assertEqual(c["2 Value"]["liquidite"], 400)  # versement de janvier pas encore arrivé
 
