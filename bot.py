@@ -117,6 +117,7 @@ CONFIG_DEFAUT = {
     "reveils_mode": "complet",  # complet (outils) | econome (sans outils, petit modèle) | arret
     "reveils_modele_econome": "claude-haiku-5-5",
     "reveils_budget_jour_usd": 3.0,  # au-delà : econome ; au double : arret jusqu'au lendemain
+    "reveils_budget_dates": {},  # un autre budget pour un jour précis : {"AAAA-MM-JJ": 8.0}
     "reveils_budget_reveil_usd": 0.75,
     "reveils_econome_semaine": "08:00-19:00",
     "mesure_depuis": "2026-12-21",  # départ de la mesure agents contre jumeaux (guide/criteres-septembre.md)
@@ -185,12 +186,13 @@ def lire_strategies() -> dict[str, dict]:
 SUFFIXE_JUMEAU = mixte.JUMEAU
 
 
-def liste_large(jour: date | None = None) -> dict[str, list[str]]:
+def liste_large(jour: date | None = None, agent: bool = False) -> dict[str, list[str]]:
     """{profil: toutes les actions achetables} (univers_direct.json), dès sa date `depuis` ; sans `jour`, même avant.
-    Un seul fichier et une seule date pour l'agent, son jumeau et son mixte : aucun n'a plus de choix que les autres."""
+    Un seul fichier et une seule date pour l'agent, son jumeau et son mixte : aucun n'a plus de choix que les autres.
+    `agent` : avec les listes de `agent_seul` (petites sociétés), que l'algo ne prend pas : il garde ses ETF."""
     try:
         u = json.loads((DONNEES / "univers_direct.json").read_text(encoding="utf-8"))
-        return u["titres"] if jour is None or jour.isoformat() >= u["depuis"] else {}
+        return u["titres"] | (u.get("agent_seul", {}) if agent else {}) if jour is None or jour.isoformat() >= u["depuis"] else {}
     except (OSError, ValueError, KeyError):
         return {}
 
@@ -845,7 +847,8 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
         textes["part_pea"] = compta.part_pea(cfg["part_pea_pct"], profil)
 
-        large = liste_large(jour).get(profil, [])
+        large = liste_large(jour, agent=True).get(profil, [])
+        textes["agent_seul"] = profil not in liste_large(jour)
 
         def dossier(univers: list[str]) -> tuple[str, list[str]]:
             return reveil.construire_prompt(profil, evenements, compte, resume, ordres, cours, lire_csv(NOTES), textes,

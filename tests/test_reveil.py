@@ -135,6 +135,8 @@ class TestModesEtRachat(unittest.TestCase):
     def test_mode_effectif(self):
         cfg = {"reveils_mode": "complet", "reveils_budget_jour_usd": 3}
         self.assertEqual([reveil.mode_effectif(cfg, d) for d in (0, 3, 6)], ["complet", "econome", "arret"])
+        un_jour = dict(cfg, reveils_budget_dates={"2027-01-04": 8.0})  # un budget plus large pour ce seul jour
+        self.assertEqual([reveil.mode_effectif(un_jour, 5, datetime(2027, 1, j, 12)) for j in (4, 5)], ["complet", "econome"])
         self.assertEqual(reveil.mode_effectif(dict(cfg, reveils_mode="econome"), 0), "econome")
         self.assertEqual(reveil.mode_effectif(dict(cfg, reveils_actifs=False), 0), "arret")
         cfg["reveils_econome_semaine"] = "08:00-19:00"

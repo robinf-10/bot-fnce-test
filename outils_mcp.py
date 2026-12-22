@@ -156,17 +156,18 @@ def _tickers_json(x) -> list[str]:
 
 def titres_du_profil() -> list[str]:
     try:
-        return json.loads((DONNEES / "univers_direct.json").read_text(encoding="utf-8"))["titres"][os.environ.get("BOT_PROFIL", "")]
+        u = json.loads((DONNEES / "univers_direct.json").read_text(encoding="utf-8"))
+        return (u["titres"] | u.get("agent_seul", {}))[os.environ.get("BOT_PROFIL", "")]
     except (OSError, ValueError, KeyError):
         return tickers_connus()
 
 
 def mesures(closes, dividendes=None) -> dict:
     c = closes.dropna()
-    if len(c) < 60:
+    if len(c) < 20:
         return {}
     r = c.pct_change().dropna().iloc[-252:]
-    return {"perf_1m": 100 * (c.iloc[-1] / c.iloc[max(0, len(c) - 22)] - 1),
+    return {"seances": len(c), "perf_1m": 100 * (c.iloc[-1] / c.iloc[max(0, len(c) - 22)] - 1),
             "perf_12m": 100 * (c.iloc[-1] / c.iloc[max(0, len(c) - 253)] - 1),
             "volatilite": 100 * float(r.std()) * 252 ** 0.5,
             "sous_plus_haut": 100 * (1 - c.iloc[-1] / c.iloc[-252:].max()),
@@ -199,6 +200,11 @@ def filtre(criteres: dict) -> str:
         carte = json.loads((DONNEES / "tableau" / "carte.json").read_text(encoding="utf-8"))["titres"]
     except (OSError, ValueError, KeyError):
         carte = {}
+    try:  # les titres hors de la carte (petites sociétés, entrées récentes)
+        carte |= {t: {"n": n, "f": f} for t, (n, f) in json.loads(
+            (DONNEES / "univers_direct.json").read_text(encoding="utf-8")).get("infos", {}).items() if t not in carte}
+    except (OSError, ValueError):
+        pass
     lignes = {t: m | {"secteur": carte.get(t, {}).get("f", ""), "nom": carte.get(t, {}).get("n", "")}
               for t in tickers if t in px and (m := mesures(px[t], div[t].fillna(0)))}
     res = appliquer_filtre(lignes, criteres)
@@ -206,7 +212,8 @@ def filtre(criteres: dict) -> str:
         return f"Aucun des {len(lignes)} titres connus ne passe ces critères."
     l = [f"{len(res)} titre(s) sur {len(lignes)} connus (perf 1 mois / 12 mois, volatilité, écart au plus haut d'un an, dividende) :"]
     l += [f"- {t} ({m['nom'] or '?'}, {m['secteur'] or '?'}) : {m['perf_1m']:+.1f} % / {m['perf_12m']:+.1f} %, vol {m['volatilite']:.0f} %, "
-          f"-{m['sous_plus_haut']:.0f} % du plus haut, dividende {m['rendement']:.1f} %" for t, m in res]
+          f"-{m['sous_plus_haut']:.0f} % du plus haut, dividende {m['rendement']:.1f} %"
+          + (f", cotée depuis {m['seances']} séances seulement : tout est compté depuis" if m["seances"] < 252 else "") for t, m in res]
     return "\n".join(l)
 
 

@@ -27,6 +27,12 @@ class TestOutilsMcp(unittest.TestCase):
         self.assertEqual([t for t, _ in outils_mcp.appliquer_filtre(lignes, {"sous_plus_haut_min": 20})], ["A"])
         self.assertEqual([t for t, _ in outils_mcp.appliquer_filtre(lignes, {"tri": "volatilite"})], ["B", "A"])
 
+    def test_societe_tout_juste_cotee_visible(self):
+        import pandas as pd
+        m = outils_mcp.mesures(pd.Series([100.0 + j for j in range(23)]))
+        self.assertEqual((m["seances"], round(m["perf_12m"])), (23, 22))
+        self.assertEqual(outils_mcp.mesures(pd.Series([100.0] * 10)), {})
+
     def test_actualites_de_tout_le_marche(self):
         """La récolte du soir, puis la recherche : par ticker, par nom, par thème."""
         art = lambda titre: {"content": {"title": titre, "pubDate": "2026-12-22T10:00:00Z", "provider": {"displayName": "S"},

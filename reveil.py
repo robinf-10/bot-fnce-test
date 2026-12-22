@@ -127,7 +127,8 @@ def mode_effectif(cfg: dict, depense_jour_usd: float, maintenant: datetime | Non
         debut, fin = plage.split("-")
         if debut <= maintenant.strftime("%H:%M") < fin:
             mode = "econome"
-    budget = float(cfg.get("reveils_budget_jour_usd") or 0)
+    ce_jour = (cfg.get("reveils_budget_dates") or {}).get(maintenant.date().isoformat()) if maintenant else None
+    budget = float(ce_jour or cfg.get("reveils_budget_jour_usd") or 0)
     if not cfg.get("reveils_actifs", True) or (budget and depense_jour_usd >= 2 * budget):
         return "arret"
     if budget and depense_jour_usd >= budget and mode == "complet":
@@ -292,9 +293,11 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "la Référence (ETF monde en PEA, qui ne paie aucun impôt en route). Ne rien faire est une décision valable.",
           f"Tickers autorisés : {', '.join(tickers) or 'aucun'}. Au plus {MAX_ORDRES} ordres. Éligibles au PEA : "
           f"{', '.join(t for t in tickers if fiscalite.eligible_pea(t)) or 'aucun'}.",
-          *([f"Tu peux aussi acheter n'importe laquelle des {len(large)} actions de ta liste : S&P 500 et CAC 40, celles de ta "
-             "doctrine s'il s'agit d'un secteur. Ton algo jumeau a exactement la même liste. Trie-la avec `filtre`, puis ouvre le "
-             "dossier de quelques titres seulement. Au PEA : celles cotées en Europe (ticker avec un point)."
+          *([f"Tu peux aussi acheter n'importe laquelle des {len(large)} actions de ta liste : "
+             + ("les petites sociétés américaines du S&P SmallCap 600. Ton algo jumeau garde ses ETF de petites sociétés : tu es jugé sur "
+                "ton choix de titres. " if textes.get("agent_seul") else
+                "S&P 500, CAC 40 et Nasdaq-100, celles de ta doctrine s'il s'agit d'un secteur. Ton algo jumeau a exactement la même liste. ")
+             + "Trie-la avec `filtre`, puis ouvre le dossier de quelques titres seulement. Au PEA : celles cotées en Europe (ticker avec un point)."
              + (f" La taxe française de {fiscalite.TAXE_ACHAT_PCT:g} % vise presque toutes celles de Paris (.PA)."
                 if jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS else "")] if large else []),
           "enveloppe : CTO ou PEA. Chaque poche a sa liquidité, et l'argent ne passe pas de l'une à l'autre. "

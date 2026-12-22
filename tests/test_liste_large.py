@@ -49,6 +49,22 @@ class TestListeLarge(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BOT_PROFIL": "2 Value"}):
             self.assertEqual(outils_mcp.titres_du_profil(), LARGE)
 
+    def test_petites_societes_pour_l_agent_seul(self):
+        (self.tmp / "univers_direct.json").write_text(json.dumps({"depuis": "2027-01-04", "titres": {"2 Value": LARGE},
+                                                                  "agent_seul": {"6 Small": ["P1", "P2"]}}))
+        jour = date(2027, 1, 4)
+        self.assertEqual(bot.liste_large(jour, agent=True)["6 Small"], ["P1", "P2"])
+        self.assertEqual(bot.liste_large(date(2027, 1, 3), agent=True), {})
+        self.assertNotIn("6 Small", bot.liste_large())  # pas de cours chaque heure pour elles
+        self.assertEqual(bot.jumeaux({}, ["6 Small"], jour)["6 Small (jumeau)"]["univers"], ["T0", "T1"])  # l'algo garde ses ETF
+        with mock.patch.dict(os.environ, {"BOT_PROFIL": "6 Small"}):
+            self.assertEqual(outils_mcp.titres_du_profil(), ["P1", "P2"])
+        prompt, autorises = reveil.construire_prompt("6 Small", ["Départ"], {**compte(), "impots": 0}, {}, [], {}, [],
+                                                     {"outils": True, "agent_seul": True}, datetime(2027, 1, 4, 10), ["ETF"], ["P1", "P2"])
+        self.assertEqual(set(autorises), {"ETF", "P1", "P2"})
+        self.assertIn("SmallCap 600", prompt)
+        self.assertNotIn("exactement la même liste", prompt)
+
     def test_l_agent_peut_acheter_sans_voir_les_500_titres(self):
         c = {**compte(), "impots": 0}
         prompt, autorises = reveil.construire_prompt("2 Value", ["Versement"], c, {}, [], {"T7": 5.0}, [], {"outils": True},
