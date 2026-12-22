@@ -482,8 +482,78 @@ def limiter(finale: dict, premiere: dict, cours: dict[str, float]) -> tuple[dict
     return {**finale, "ordres": gardes}, refus
 
 
+JOURS_SEMAINE = ("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche")
+MOIS = ("janv(?:ier)?", "févr?(?:ier)?", "mars", "avr(?:il)?", "mai", "juin", "juil(?:let)?", "août", "sept(?:embre)?", "oct(?:obre)?",
+        "nov(?:embre)?", "déc(?:embre)?")
+DATE = re.compile(r"\b(?P<a1>20\d\d)-(?P<m1>\d\d)-(?P<j1>\d\d)\b|(?<![\d/.,])(?P<j2>\d{1,2})/(?P<m2>\d\d)(?:/(?P<a2>20\d\d|\d\d))?(?![\d/])"
+                  r"|\b(?P<j3>\d{1,2})(?:er)? (?P<m3>" + "|".join(MOIS) + r")\b\.?(?: (?P<a3>20\d\d)\b)?", re.I)
+A_VENIR = re.compile(r"attendue?s? (?:le|pour|au|vers)|prévue?s? (?:le|pour|au)|à venir|publiera|publieront|annoncera|annonceront|aur(?:a|ont) lieu", re.I)
+UNITES = {"jour": 1, "semaine": 7, "mois": 30.4}
+DUREE = r"(\d+) (jour|semaine|mois)s?"
+COLLE = 12  # caractères au plus entre la date et « dans N jours » : plus loin, la durée parle d'autre chose (prévision à 3 mois)
+
+
+def _dates(phrase: str, jour: date) -> list[tuple[re.Match, date | None]]:
+    """Les dates d'une phrase ; None si elle n'existe pas (31/02). Sans année : la plus proche d'aujourd'hui."""
+    out = []
+    for x in DATE.finditer(phrase):
+        g = next([x[f"{c}{k}"] for c in "jma"] for k in "123" if x[f"j{k}"])
+        m = int(g[1]) if g[1].isdigit() else next(i for i, n in enumerate(MOIS, 1) if re.fullmatch(n, g[1], re.I))
+        if not 1 <= m <= 12:
+            continue  # « 50/50 » n'est pas une date
+        d = []
+        for a in [int(g[2]) % 100 + 2000] if g[2] else (jour.year - 1, jour.year, jour.year + 1):
+            try:
+                d.append(date(a, m, int(g[0])))
+            except ValueError:
+                pass
+        out.append((x, min(d, key=lambda y: abs(y - jour)) if d else None))
+    return out
+
+
+def dates_douteuses(reponse: dict, jour: date) -> list[dict]:
+    """Objections calculées, sans modèle : jour de semaine faux, « dans N jours » faux, événement annoncé mais déjà passé.
+    shortcut: les durées écrites en lettres et les phrases à plusieurs dates sans « N jours avant/après » ne sont pas vues,
+    à étendre si `data/reflexions.jsonl` en montre."""
+    ordres, x = reponse.get("ordres") or [], reponse.get("reflexion") or {}
+    textes = [(o.get("ticker"), o.get("raison")) for o in ordres]
+    textes += [(ordres[0].get("ticker") if ordres else "", t) for t in
+               (reponse.get("explication"), x.get("pourquoi_ce_titre"), x.get("pourquoi_maintenant"), *(f.get("fait") for f in x.get("faits") or []))]
+    out, vus = [], set()
+    for ticker, texte in textes:
+        for phrase in re.split(r"(?<=[.;!?])\s+|\n", str(texte or "")):
+            l, faux = _dates(phrase, jour), []
+            dit = lambda d: f"le {d:%d/%m/%Y} est un {JOURS_SEMAINE[d.weekday()]}, " + (
+                "aujourd'hui" if d == jour else f"dans {(d - jour).days} jours" if d > jour else f"passé depuis {(jour - d).days} jours")
+            proche = lambda n, u, vrai: abs(int(n) * UNITES[u.lower()] - vrai) <= max(3, 0.3 * vrai)  # jours ouvrés ou calendaires
+            for m, d in l:
+                if d is None:
+                    faux.append(f"le {m[0]} n'existe pas")
+                    continue
+                nom = re.search(r"(\w+) $", phrase[:m.start()])
+                if nom and nom[1].lower() in JOURS_SEMAINE and nom[1].lower() != JOURS_SEMAINE[d.weekday()]:
+                    faux.append(dit(d))
+                for n in re.finditer(r"\b(dans|il y a) " + DUREE, phrase, re.I):
+                    vrai = (d - jour).days if n[1].lower() == "dans" else (jour - d).days
+                    if max(n.start() - m.end(), m.start() - n.end()) <= COLLE and (vrai < 0 or not proche(n[2], n[3], vrai)):
+                        faux.append(dit(d))
+            if len(l) == 1 and l[0][1] and l[0][1] < jour:
+                if A_VENIR.search(phrase) and not re.search(r"\bétai(?:t|ent)\b", phrase, re.I):
+                    faux.append(dit(l[0][1]))
+            elif len(l) == 2 and all(d for _, d in l):
+                ecart, n = abs((l[0][1] - l[1][1]).days), re.search(DUREE + r" (?:avant|après)", phrase, re.I)
+                if n and not proche(*n.groups(), ecart):
+                    faux.append(f"il y a {ecart} jours entre le {l[0][1]:%d/%m/%Y} et le {l[1][1]:%d/%m/%Y}")
+            if faux and phrase not in vus:
+                vus.add(phrase)
+                out.append({"ticker": str(ticker or ""), "sujet": "moment", "gravite": "importante",
+                            "objection": f"Date à revoir : « {shorten(phrase, 200, placeholder=' …')} »",
+                            "preuve": f"calcul du bot, nous sommes le {jour:%d/%m/%Y} : " + " ; ".join(dict.fromkeys(faux)) + "."})
+    return out[:3]
+
+
 def relire(dossier: str, reponse: dict, refus: list[str], types: list[str], cours: dict[str, float],
-           demander) -> tuple[dict, dict, list[str]]:
+           demander, jour: date | None = None) -> tuple[dict, dict, list[str]]:
     """(décision finale, trace à journaliser, refus en plus). `demander(prompt, schema, systeme)` appelle Claude.
     `dossier` : le prompt de l'agent, réduit aux titres proposés et détenus (trois fois moins de tokens).
 
@@ -496,6 +566,8 @@ def relire(dossier: str, reponse: dict, refus: list[str], types: list[str], cour
         trace.update(objections=critique["objections"], non_verifie=critique.get("non_verifie", ""))
     except Exception as e:
         trace["erreur"] = f"relecture : {e}"[:300]
+    if jour:
+        trace["objections"] = trace["objections"] + dates_douteuses(reponse, jour)
     if not refus and not trace["objections"]:
         return reponse, trace, []
     try:

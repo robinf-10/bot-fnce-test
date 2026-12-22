@@ -890,7 +890,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 refus = reveil.valider(reponse, profil, compte, ordres, cours, autorises, set(TYPES), jour, maintenant,
                                        vendus, enquete)[1]
                 proposes = sorted({str(o.get("ticker", "")).strip() for o in reponse["ordres"]} & set(autorises))
-                reponse, trace, en_plus = reveil.relire(dossier(proposes)[0], reponse, refus, list(TYPES), cours, demander)
+                reponse, trace, en_plus = reveil.relire(dossier(proposes)[0], reponse, refus, list(TYPES), cours, demander, jour)
                 ligne["relecture"] = json.dumps(trace, ensure_ascii=False)
         except Exception as e:
             ligne.update(decision="erreur", explication=str(e)[:300])

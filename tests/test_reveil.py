@@ -311,6 +311,30 @@ class TestRelire(unittest.TestCase):
         rep, _, _ = self.relire({"objections": []}, RuntimeError("quota"), refus=["NVDA : non autorisé"])
         self.assertEqual(len(rep["ordres"]), 1)
 
+    def test_dates_recalculees_par_le_bot(self):
+        jour = date(2026, 10, 1)  # un jeudi
+        lire = lambda t: reveil.dates_douteuses({"ordres": [ordre_rep(raison=t)]}, jour)
+        for faux in ("Résultats attendus le 29/10, soit 7 jours avant la fin du challenge le 08/10.",  # l'erreur vue ailleurs
+                     "Résultats attendus le 24/09.", "Résultats mardi 29/10.", "Résultats le 2026-10-29, dans 7 jours.",
+                     "Catalyseur dans 3 semaines (le 5 octobre).", "Dividende le 31/11.", "Accord signé le 1er sept., il y a 5 jours."):
+            self.assertEqual(len(lire(faux)), 1, faux)
+        for juste in ("Résultats attendus jeudi 29/10, dans 4 semaines.", "Résultats publiés le 24/09, meilleurs qu'attendu.",
+                      "Ils étaient attendus le 24/09.", "Prévision de 5 % dans 3 mois, portée par les résultats du 27/01.",
+                      "Répartition 50/50, PER de 12,5 ; 2 majeurs clients.", "Résultats le 08/10, dans 5 jours.", "", None):
+            self.assertEqual(lire(juste), [], juste)
+        self.assertIn("jeudi, dans 28 jours", lire("Résultats le 2026-10-29, dans 7 jours.")[0]["preuve"])
+
+    def test_une_date_fausse_revient_a_l_agent(self):
+        appels = []
+
+        def demander(prompt, schema=None, systeme=None):
+            appels.append(prompt)
+            return {"objections": [], "non_verifie": ""} if systeme == reveil.SYSTEME_CRITIQUE else {"decision": "rien", "ordres": []}
+        premiere = {"decision": "ordres", "ordres": [ordre_rep(raison="Résultats attendus le 24/09.")]}
+        rep, trace, _ = reveil.relire(self.PROMPT, premiere, [], list(TYPES), {"AAPL": 190}, demander, date(2026, 10, 1))
+        self.assertEqual((len(appels), rep["ordres"], trace["objections"][0]["sujet"]), (2, [], "moment"))
+        self.assertIn("passé depuis 7 jours", appels[1])
+
 
 class TestReveilSynchrone(unittest.TestCase):
     def test_github_actions_met_en_attente_sans_processus(self):
