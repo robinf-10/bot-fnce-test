@@ -36,6 +36,17 @@ class TestCours(unittest.TestCase):
         self.assertEqual(devises, {"AAPL": "USD", "CW8.PA": "EUR"})
 
 
+    def test_cloture_oubliee_par_yahoo(self):
+        info = lambda devise="EUR", vue="2026-12-17": {"cours_eur": 6.317, "devise": devise, "cloture_veille_eur": 6.19,
+                                                       "jour": "2026-12-22", "jour_veille": vue}
+        cours = {"TROU": info(), "COMPLET": info(vue="2026-12-21"), "DOLLAR": info("USD"), "SANS": info()}
+        histo = [{"date": d, "ticker": t, "cours_eur": c} for t in ("TROU", "COMPLET", "DOLLAR", "PARTI")
+                 for d, c in (("2026-12-20", "6.19"), ("2026-12-21", "6.332"), ("2026-12-22", "6.4"))]
+        bot.completer_veilles(cours, histo)
+        self.assertEqual({t: i["cloture_veille_eur"] for t, i in cours.items()},
+                         {"TROU": 6.332, "COMPLET": 6.19, "DOLLAR": 6.19, "SANS": 6.19})
+
+
 class TestActus(unittest.TestCase):
     def test_titres_recents_nettoyes(self):
         from datetime import datetime, timezone

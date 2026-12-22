@@ -249,7 +249,7 @@ def tickers_suivis(ordres: list[dict], autres: set[str] = frozenset()) -> list[s
 
 
 def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, dict]:
-    """Renvoie {ticker: {cours_eur, devise, cours_brut, cloture_veille_eur, jour}} via Yahoo Finance.
+    """Renvoie {ticker: {cours_eur, devise, cours_brut, cloture_veille_eur, jour, jour_veille}} via Yahoo Finance.
 
     Un seul téléchargement groupé pour tous les cours (bougies journalières : la dernière
     est le cours du moment pendant la séance). La devise de chaque ticker est demandée
@@ -274,15 +274,15 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
     df = yf.download(tout, period="5d", interval="1d", progress=False,
                      auto_adjust=False, group_by="ticker", threads=True)
 
-    def deux_derniers(t: str) -> tuple[float, float | None, str] | None:
+    def deux_derniers(t: str) -> tuple[float, float | None, str, str] | None:
         try:
             serie = df[t]["Close"].dropna()
         except KeyError:
             return None
         if serie.empty:
             return None
-        veille = float(serie.iloc[-2]) if len(serie) > 1 else None
-        return float(serie.iloc[-1]), veille, str(serie.index[-1])[:10]
+        veille, jour_veille = (float(serie.iloc[-2]), str(serie.index[-2])[:10]) if len(serie) > 1 else (None, "")
+        return float(serie.iloc[-1]), veille, str(serie.index[-1])[:10], jour_veille
 
     taux = {"EUR": 1.0}
     for d, paire in paires.items():
@@ -299,15 +299,28 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
             print(f"[cours] {t} : pas de cours", file=sys.stderr)
             continue
         facteur = taux[d] * (0.01 if brut_devise in ("GBp", "GBX") else 1.0)
-        dernier, veille, jour = v
+        dernier, veille, jour, jour_veille = v
         resultats[t] = {
             "cours_eur": round(dernier * facteur, 6),
             "devise": brut_devise,
             "cours_brut": dernier,
             "cloture_veille_eur": round(veille * facteur, 6) if veille else None,
             "jour": jour,
+            "jour_veille": jour_veille,
         }
     return resultats
+
+
+def completer_veilles(cours: dict[str, dict], historique: list[dict]) -> None:
+    """Yahoo oublie parfois la clôture de la veille : la variation partirait de plusieurs jours en arrière.
+    Le dernier cours gardé par le bilan du soir la remplace s'il est plus récent (en place).
+
+    shortcut: titres en euros seulement, un cours converti mêlerait le change à la variation ; à étendre si
+    Yahoo oublie aussi des clôtures ailleurs."""
+    for h in historique:
+        i, prix = cours.get(h["ticker"]), compta._f(h["cours_eur"])
+        if i and i["devise"] == "EUR" and prix > 0 and i["jour_veille"] < h["date"] < i["jour"]:
+            i["cloture_veille_eur"], i["jour_veille"] = prix, h["date"]
 
 
 def formater_actus(ticker: str, articles: list[dict], maintenant: datetime, jours: int = 7) -> str | None:
@@ -892,6 +905,7 @@ def passage(cfg: dict, sync: bool) -> None:
         return
     devises = etat.setdefault("devises", {})
     cours = recuperer_cours(tickers, devises)
+    completer_veilles(cours, lire_csv(HISTO_PRIX))
 
     prix_actuels = {t: i["cours_eur"] for t, i in cours.items()}
     for profil, strat in strats.items():  # à chaque passage : un stop n'attend pas

@@ -67,6 +67,12 @@ def net_apres_impots(sim: dict, cours, rendements, enveloppe: str, taux: dict = 
             qte[t] = qte.get(t, 0) - q
 
     impots, cout_total = 0.0, 0.0  # impots : payés ; cout_total : avec la croissance perdue
+    parti = 0.0  # impôts déjà payés, en parts d'indice
+
+    def a_moi(i: int) -> float:
+        """Le backtest garde investi l'argent des impôts : cette part ne gagne plus rien, donc ne paie plus rien."""
+        return max(0.0, 1 - parti * indice[i] / valeurs[i]) if valeurs[i] > 0 else 0.0
+
     if enveloppe == "cto":
         # dividendes : estimés au jour le jour (valeur de la ligne × rendement glissant / 252)
         div_par_an: dict[int, float] = {}
@@ -90,14 +96,17 @@ def net_apres_impots(sim: dict, cours, rendements, enveloppe: str, taux: dict = 
                 use = min(p, g)
                 g -= use
                 reports[k] = (a, p - use)
-            impot = taux["pfu"] * (g + div_par_an.get(an, 0))
+            fin_an = bisect.bisect_right(dates, date(an, 12, 31)) - 1
+            impot = taux["pfu"] * (g + div_par_an.get(an, 0)) * a_moi(fin_an)
             # payé au 15/09 de l'année suivante ; si la période finit avant, il part avec l'impôt de sortie
             paye = min(bisect.bisect_left(dates, date(an + 1, 9, 15)), len(dates) - 1)
             impots += impot
             cout_total += impot * indice[-1] / indice[paye]
+            if date(an + 1, 9, 15) <= dates[-1]:
+                parti += impot / indice[paye]
         latent = sum(q * _dernier(cours, t) - q * pmp.get(t, 0) for t, q in qte.items() if q > 1e-9)
         reste_pertes = sum(p for _, p in reports)
-        sortie = taux["pfu"] * max(0.0, latent - reste_pertes)
+        sortie = taux["pfu"] * max(0.0, latent - reste_pertes) * a_moi(-1)
     else:
         annees = (dates[-1] - dates[0]).days / 365.25
         sortie = (taux["prelevements_sociaux"] if annees >= ANS_PEA else taux["pfu"]) * max(0.0, brut - verse)

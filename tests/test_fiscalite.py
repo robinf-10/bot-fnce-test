@@ -44,6 +44,18 @@ class TestFiscalite(unittest.TestCase):
         r = fiscalite.net_apres_impots(s, self.cours, None, "cto")
         self.assertAlmostEqual(r["impots_payes"], 0.314 * (700 - 200), places=2)  # la perte de 200 € s'impute
 
+    def test_argent_des_impots_taxe_une_seule_fois(self):
+        """Doubler, vendre, payer, doubler, vendre : le net est celui d'un compte qui paie vraiment en route."""
+        dates = [date(2020, 1, 2), date(2020, 6, 1), date(2021, 9, 15), date(2022, 6, 1), date(2024, 1, 2)]
+        o = lambda d, op, q, c: {"date_heure": d, "ticker": "A", "operation": op, "quantite": q, "cours_eur": c}
+        s = {"dates": dates, "valeurs": [1000, 2000, 2000, 4000, 4000], "flux": [1000, 0, 0, 0, 0],
+             "executions": [o("2020-01-02", "Achat", 10, 100), o("2020-06-01", "Vente", 10, 200),
+                            o("2021-09-15", "Achat", 10, 200), o("2022-06-01", "Vente", 10, 400)]}
+        r = fiscalite.net_apres_impots(s, self.cours, None, "cto")
+        apres_1 = 2000 - 0.314 * 1000  # payé le 15/09/2021, le reste double
+        self.assertAlmostEqual(r["impots_payes"], 0.314 * 1000 + 0.314 * apres_1, places=2)
+        self.assertAlmostEqual(r["net"], 2 * apres_1 - 0.314 * apres_1, places=2)
+
     def test_eligibilite(self):
         self.assertTrue(fiscalite.eligible_pea("DCAM.PA"))
         self.assertTrue(fiscalite.eligible_pea("SAP.DE"))
