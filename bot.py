@@ -29,6 +29,7 @@ from textwrap import shorten
 from zoneinfo import ZoneInfo
 
 import compta
+import conseiller
 import fiscalite
 import mixte
 import reveil
@@ -54,6 +55,8 @@ HISTO_PRIX = DATA / "historique_prix.csv"
 HISTO_COMPTES = DATA / "historique_comptes.csv"  # une ligne par profil et par soir : la courbe du direct
 NOTES = DATA / "notes.csv"
 BILAN = DATA / "bilan.md"
+CONSEILS = DATA / "conseils.csv"  # les probabilités du conseiller, une ligne par achat d'agent
+FAIBLES = DATA / "points_faibles.json"  # son carnet : les erreurs répétées de chaque doctrine
 ACTUS = DATA / "actus"
 REVEILS = DATA / "reveils.csv"
 REFLEXIONS = DATA / "reflexions.jsonl"  # le journal de réflexion : une ligne JSON par réveil
@@ -125,6 +128,7 @@ CONFIG_DEFAUT = {
     "depart_officiel": "",  # ce jour-là, tous les comptes repartent vides avec la même somme ; l'essai d'avant est archivé
     "profil_candidats": "",  # le profil qui peut acheter les petites valeurs trouvées le soir ; vide : pas de recherche
     "mixte_depuis": "",  # départ du mixte (l'algo propose, l'agent confirme ou freine) ; vide : pas de mixte
+    "conseiller_depuis": "",  # dès ce jour, le conseiller juge le soir les achats des agents ; vide : pas de conseiller
     "pea_depuis": "2027-01-01",  # les versements datés de ce jour ou après vont en partie au PEA
     "part_pea_pct": {},  # {profil: % de chaque versement au PEA} ; un jumeau suit son agent
     "profils": [],
@@ -980,6 +984,46 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
         return ligne
 
 
+def faire_conseil(cfg: dict, maintenant: datetime, sync: bool, appeler=reveil.appeler_claude) -> dict | None:
+    """Après le bilan : le conseiller juge les achats du jour des agents. Une panne ne touche ni les ordres ni les comptes."""
+    jour = maintenant.date()
+    if not cfg["conseiller_depuis"] or jour.isoformat() < cfg["conseiller_depuis"]:
+        return None
+    executions, notes = lire_csv(EXECUTIONS), lire_csv(NOTES)
+    cours = {p["ticker"]: compta._f(p["cours_eur"]) for p in lire_csv(PRIX)}
+    agents = [p for p in cfg["profils"] if p in liste_large(agent=True)]
+    achats = [e for e in conseiller.a_juger(executions, lire_csv(CONSEILS), agents, jour, cfg["ticker_reference"]) if cours.get(e["ticker"])]
+    if not achats or reveil.mode_effectif(cfg, depense_du_jour(jour)) == "arret":
+        return None
+    ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": "Conseiller", "mode": "sans outils", "decision": "avis",
+             "evenements": f"{len(achats)} achat(s) à juger", "ordres_acceptes": 0, "effort": cfg["reveils_effort"]}
+    debut = time.time()
+    try:
+        faibles = json.loads(FAIBLES.read_text(encoding="utf-8")) if FAIBLES.exists() else []
+        reflexions = [json.loads(l) for l in REFLEXIONS.read_text(encoding="utf-8").splitlines() if l.strip()] if REFLEXIONS.exists() else []
+        textes = {f"actus/{f.stem}": f.read_text(encoding="utf-8") for f in ACTUS.glob("*.md")} if ACTUS.exists() else {}
+        textes |= {f"fiche/{p}": reveil.fiche(AGENTS, p) for p in {e["profil"] for e in achats}}
+        sortie = appeler(conseiller.construire_prompt(achats, cours, reflexions, notes, {e["ordre_id"]: e["raison"] for e in executions}, faibles, textes, jour),
+                         [], cfg["reveils_modele"], systeme=conseiller.SYSTEME, schema_reponse=conseiller.SCHEMA, effort=cfg["reveils_effort"],
+                         budget_usd=cfg["reveils_budget_reveil_usd"])
+        compter(ligne, sortie)
+        reponse = lire_reponse(sortie)
+        avis = conseiller.lignes(reponse, achats, cours, ligne["date_heure"], ligne["modele"])
+        ajouter_csv(CONSEILS, conseiller.CHAMPS, avis)
+        if nouveaux := conseiller.faiblesses(reponse, notes, jour):
+            FAIBLES.write_text(json.dumps(faibles + nouveaux, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        ligne["explication"] = f"{len(avis)} avis, {len(nouveaux)} point(s) faible(s)"
+    except Exception as e:
+        ligne.update(decision="erreur", explication=str(e)[:300])
+        print(f"[conseiller] {type(e).__name__}", file=sys.stderr)
+    ligne["duree_s"] = round(time.time() - debut)
+    ajouter_csv(REVEILS, CHAMPS_REVEILS, [ligne])
+    print(f"[conseiller] {len(achats)} achat(s) à juger, {ligne.get('cout_usd', '')} $")
+    if sync:
+        git_push([CONSEILS, FAIBLES, REVEILS], f"conseiller : {len(achats)} achat(s) jugé(s)")
+    return ligne
+
+
 def reveiller(profil: str, evenements: list[str], cfg: dict, sync: bool) -> dict:
     os.environ["BOT_PROFIL"] = profil.removesuffix(mixte.SUFFIXE)  # l'outil `filtre` trie la liste de ce profil
     if profil.endswith(mixte.SUFFIXE):
@@ -1194,6 +1238,8 @@ def passage(cfg: dict, sync: bool) -> None:
     ecrire_etat(etat)
     if sync and (fichiers or json.dumps(etat, sort_keys=True) != etat_avant):
         git_push(fichiers + [ETAT], message)
+    if bilan and not os.environ.get("BOT_SANS_REVEIL"):  # en dernier : tout le reste est déjà enregistré
+        faire_conseil(cfg, maintenant, sync)
 
 
 def main() -> None:
