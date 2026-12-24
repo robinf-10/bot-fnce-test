@@ -28,6 +28,7 @@ from pathlib import Path
 from textwrap import shorten
 from zoneinfo import ZoneInfo
 
+import calendrier
 import compta
 import conseiller
 import fiscalite
@@ -446,16 +447,13 @@ def ecrire_actus_marche(deja: set[str], maintenant: datetime, lire=None) -> None
 # ---------- ordres ----------
 
 def bourse_ouverte(ticker: str, jour_cours: str | None, maintenant: datetime) -> bool:
-    """La Bourse du titre cote-t-elle en ce moment ? Un jour férié se voit au dernier cours, qui date d'avant.
-
-    shortcut: les demi-séances (24 et 31/12) sont vues ouvertes jusqu'au soir, à revoir si on ajoute un calendrier.
-    """
+    """La Bourse du titre cote-t-elle en ce moment ? Le dernier cours doit aussi dater du jour : Francfort (.DE) a ses propres fermetures."""
     if ticker.endswith(("-EUR", "-USD")):  # crypto : jour et nuit
         return True
-    fuseau, debut, fin = (("Europe/Paris", "09:00", "17:30") if "." in ticker  # .PA, .DE, .AS
-                          else ("America/New_York", "09:30", "16:00"))
-    la_bas = maintenant.astimezone(ZoneInfo(fuseau))
-    return jour_cours == la_bas.date().isoformat() and debut <= la_bas.strftime("%H:%M") < fin
+    bourse = calendrier.PARIS if "." in ticker else calendrier.NEW_YORK  # .PA, .DE, .AS
+    jour = maintenant.astimezone(ZoneInfo(bourse)).date()
+    s = calendrier.seance(bourse, jour)
+    return bool(s) and jour_cours == jour.isoformat() and s[0] <= maintenant < s[1]
 
 
 def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
@@ -788,7 +786,8 @@ def chercher_candidats(maintenant: datetime, etat: dict, cfg: dict) -> set[str]:
     limite = (maintenant.date() - timedelta(days=5)).isoformat()
     gardes = [c for c in lire_candidats() if c["vu_le"] >= limite]
     try:
-        trouves = veille.candidats(veille.petites_valeurs_en_hausse(), veille.carte_cik(), maintenant)
+        trouves = (veille.candidats(veille.petites_valeurs_en_hausse(), veille.carte_cik(), maintenant)
+                   if calendrier.seance(calendrier.NEW_YORK, maintenant.date()) else [])
     except Exception as e:
         print(f"[candidats] recherche en échec : {type(e).__name__}", file=sys.stderr)  # journaux publics
         trouves = []
@@ -1074,7 +1073,7 @@ def git_push(fichiers: list[Path], message: str) -> None:
 def relever_marche(deja: set[str], etat: dict, maintenant: datetime, cfg: dict, lire=recuperer_cours) -> None:
     """Une fois par heure de Bourse, les cours de la liste large, à part : une panne ici ne touche ni les ordres ni les comptes."""
     autres = sorted({t for l in liste_large().values() for t in l} - deja)
-    if (not autres or maintenant.weekday() > 4 or not 9 <= maintenant.hour <= 22
+    if (not autres or not calendrier.seances(maintenant.date()) or not 9 <= maintenant.hour <= 22
             or time.time() - etat.get("dernier_marche", 0) < cfg["minutes_entre_commits_prix"] * 60):
         return
     etat["dernier_marche"] = time.time()  # même en échec : on n'insiste pas auprès de Yahoo
@@ -1183,7 +1182,8 @@ def passage(cfg: dict, sync: bool) -> None:
     alertes = detecter_alertes(cours, cfg["seuil_alerte_pct"], deja, maintenant)
     etat["alertes_envoyees"] = sorted(c for c in deja if c[:10] >= (jour - timedelta(days=7)).isoformat())
 
-    if cfg["reveils_actifs"] and not os.environ.get("BOT_SANS_REVEIL"):
+    # Bourses fermées toute la journée : un agent ne pourrait rien acheter, la file attend le prochain jour ouvert
+    if cfg["reveils_actifs"] and not os.environ.get("BOT_SANS_REVEIL") and calendrier.seances(jour):
         pilotes = {p for p, s in strats.items() if strategies.pilote_par_bot(s)}
         evts, orphelines = reveil.choisir(executions, alertes, ordres, comptes, pilotes)
         if orphelines:  # journaux publics : le nombre, pas le message (il nomme le titre)
@@ -1259,8 +1259,14 @@ def main() -> None:
                    help="régler les réveils : complet (outils), econome (sans outils), arret ; écrit config.json")
     p.add_argument("--reveil", nargs=2, metavar=("PROFIL", "EVENEMENTS_JSON"),
                    help="usage interne : réveiller l'agent d'un profil")
+    p.add_argument("--attente", action="store_true", help="afficher le nombre de secondes avant le prochain passage utile (0 : maintenant)")
     args = p.parse_args()
     cfg = lire_config()
+    if args.attente:
+        maintenant, etat = datetime.now().astimezone(), lire_etat()
+        en_file = bool(etat.get("file_reveils")) and etat.get("file_jour") == maintenant.date().isoformat()
+        print(max(0, round((calendrier.prochain_passage(maintenant, cfg["heure_bilan"], etat.get("dernier_bilan", ""), en_file) - maintenant).total_seconds())))
+        return
     sync = cfg["git_sync"] and not args.sans_git
     if args.mode:
         brut = json.loads(CONFIG.read_text(encoding="utf-8")) if CONFIG.exists() else {}

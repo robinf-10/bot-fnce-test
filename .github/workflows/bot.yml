@@ -1,4 +1,5 @@
-# Un passage du bot toutes les 15 minutes, sur les données du repo privé (lecture et écriture).
+# Un passage du bot toutes les 15 minutes quand une Bourse est ouverte, sur les données du repo privé (lecture et écriture).
+# La nuit, le week-end et les jours fériés, la course dort : un seul passage le soir, pour les nouvelles (calendrier.py).
 # GitHub ne lance les tâches planifiées que toutes les 3 à 6 heures : chaque course enchaîne donc les passages
 # pendant 5 h 30, et la course planifiée suivante attend son tour (concurrency).
 # Le journal d'un repo public est visible de tous : le bot écrit son journal dans le repo privé
@@ -54,6 +55,14 @@ jobs:
           [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && export BOT_SANS_REVEIL=1
           fin=$(( $(date +%s) + 330 * 60 )); echecs=0
           while :; do
+            attente=$(python bot.py --attente 2>/dev/null) || attente=0  # dans le doute, on passe
+            maintenant=$(date +%s)
+            if [ $(( maintenant + attente )) -ge "$fin" ]; then
+              echo "Bourses fermées : rien à faire avant la fin de cette course"
+              [ "$fin" -gt "$maintenant" ] && sleep $(( fin - maintenant ))
+              break
+            fi
+            [ "$attente" -gt 0 ] && echo "Bourses fermées : prochain passage dans $(( attente / 60 )) min" && sleep "$attente"
             debut=$(date +%s)
             timeout 20m python bot.py > "$RUNNER_TEMP/journal.log" 2>&1
             code=$?

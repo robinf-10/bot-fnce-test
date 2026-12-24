@@ -80,6 +80,8 @@ class TestBourseFermee(unittest.TestCase):
             ("DCAM.PA", "2026-12-21", "2026-12-21T17:30+01:00", False),
             ("DCAM.PA", "2026-12-31", "2027-01-01T10:00+01:00", False),  # férié
             ("DCAM.PA", None, "2026-12-21T10:00+01:00", False),
+            ("DCAM.PA", "2026-12-24", "2026-12-24T14:10+01:00", False),  # demi-séance
+            ("VTV", "2026-12-24", "2026-12-24T19:05+01:00", False),
             ("BTC-EUR", "2026-12-20", "2026-12-20T03:00+01:00", True)]:
             with self.subTest(ticker=ticker, quand=quand):
                 self.assertEqual(self.ouverte(ticker, jour, quand), attendu)
