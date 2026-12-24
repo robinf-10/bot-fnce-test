@@ -16,10 +16,12 @@ import io
 import json
 import os
 import sys
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 ENQUETE = os.environ.get("BOT_ENQUETE")
+PAUSE_YAHOO = 5  # secondes avant de redemander ce que Yahoo a refusé
 APPELS_MAX = 12  # par réveil : quelques titres comparés, pas une exploration
 DONNEES = Path(os.environ.get("BOT_DONNEES", Path(__file__).resolve().parent)).expanduser()
 
@@ -188,14 +190,35 @@ def appliquer_filtre(lignes: dict[str, dict], criteres: dict) -> list[tuple[str,
     return sorted(garde, key=lambda x: -(x[1].get(tri) or 0) if tri != "volatilite" else x[1].get(tri) or 0)[:15]
 
 
-def filtre(criteres: dict) -> str:
+def mesures_du_jour(tickers: list[str]) -> dict[str, dict]:
+    """{ticker: mesures}, gardées une heure pour tous les agents : 563 titres par appel, et Yahoo finissait par refuser. Ce qui manque est
+    redemandé une fois ; une réponse partielle ne fait plus échouer l'outil."""
     import yfinance as yf
 
+    f = DONNEES / "logs" / "filtre.json"
+    try:
+        garde = json.loads(f.read_text(encoding="utf-8")) if time.time() - f.stat().st_mtime < 3600 else {}
+    except (OSError, ValueError):
+        garde = {}
+    for essai in range(2):
+        if not (manque := [t for t in tickers if t not in garde]):
+            break
+        if essai:
+            time.sleep(PAUSE_YAHOO)
+        df = yf.download(manque, period="14mo", auto_adjust=True, actions=True, progress=False, threads=True)
+        px, div = df["Close"], df["Dividends"] if "Dividends" in df else {}
+        neuves = {t: m for t in manque if t in px and t in div and (m := mesures(px[t], div[t].fillna(0)))}
+        garde |= {t: {k: v if isinstance(v, int) else float(v) for k, v in m.items()} for t, m in neuves.items()}
+    f.parent.mkdir(exist_ok=True)
+    f.write_text(json.dumps(garde), encoding="utf-8")
+    return {t: garde[t] for t in tickers if t in garde}
+
+
+def filtre(criteres: dict) -> str:
     tickers = titres_du_profil()
     if not tickers:
         return "Aucun titre connu."
-    df = yf.download(tickers, period="14mo", auto_adjust=True, actions=True, progress=False, threads=True)
-    px, div = df["Close"], df["Dividends"]
+    connues = mesures_du_jour(tickers)
     try:
         carte = json.loads((DONNEES / "tableau" / "carte.json").read_text(encoding="utf-8"))["titres"]
     except (OSError, ValueError, KeyError):
@@ -206,7 +229,7 @@ def filtre(criteres: dict) -> str:
     except (OSError, ValueError):
         pass
     lignes = {t: m | {"secteur": carte.get(t, {}).get("f", ""), "nom": carte.get(t, {}).get("n", "")}
-              for t in tickers if t in px and (m := mesures(px[t], div[t].fillna(0)))}
+              for t, m in connues.items()}
     res = appliquer_filtre(lignes, criteres)
     if not res:
         return f"Aucun des {len(lignes)} titres connus ne passe ces critères."

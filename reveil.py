@@ -629,5 +629,10 @@ def _lancer(prompt, types, modele, systeme, schema_reponse, outils: list[str], b
         cmd += ["--effort", effort]
     r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=delai_s)
     if r.returncode != 0:
-        raise RuntimeError(f"claude a échoué ({r.returncode}) : {r.stderr.strip()[:300]}")
+        try:  # la cause (quota, budget de l'appel) est le plus souvent dans la réponse, pas dans stderr
+            s = json.loads(r.stdout)
+            cause = f"{s.get('subtype', '')} {s.get('result') or ''}"
+        except (ValueError, AttributeError):
+            cause = ""
+        raise RuntimeError(f"claude a échoué ({r.returncode}) : {(r.stderr.strip() or cause.strip())[:300]}")
     return json.loads(r.stdout)

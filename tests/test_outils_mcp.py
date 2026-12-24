@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bot  # noqa: E402
@@ -19,6 +20,20 @@ class TestOutilsMcp(unittest.TestCase):
         self.assertIsNone(outils_mcp.repondre({"method": "notifications/initialized"}))
         r = outils_mcp.repondre({"id": 3, "method": "tools/call", "params": {"name": "inconnu", "arguments": {}}})
         self.assertIn("Outil inconnu", r["result"]["content"][0]["text"])
+
+    def test_mesures_partielles(self):
+        """Yahoo refuse un titre : il est redemandé une fois, puis les mesures servent une heure sans nouvel appel."""
+        import pandas as pd
+        jours = pd.bdate_range("2026-01-01", periods=30)
+
+        def reponse(*titres):
+            return pd.concat({"Close": pd.DataFrame({t: range(10, 40) for t in titres}, index=jours, dtype=float),
+                              "Dividends": pd.DataFrame({t: 0.1 for t in titres}, index=jours)}, axis=1)
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(outils_mcp, "DONNEES", Path(t)), mock.patch.object(outils_mcp, "PAUSE_YAHOO", 0), \
+                mock.patch("yfinance.download", side_effect=[reponse("A"), reponse("B")]) as dl:
+            self.assertEqual(sorted(outils_mcp.mesures_du_jour(["A", "B"])), ["A", "B"])
+            self.assertEqual(outils_mcp.mesures_du_jour(["B"])["B"]["seances"], 30)
+            self.assertEqual([c.args[0] for c in dl.call_args_list], [["A", "B"], ["B"]])
 
     def test_filtre(self):
         lignes = {"A": {"perf_1m": -25, "perf_12m": 5, "volatilite": 30, "sous_plus_haut": 30},
