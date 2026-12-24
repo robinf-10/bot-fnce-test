@@ -64,14 +64,17 @@ def section_comptes(faits: dict | None, au: date | None = None) -> list[str]:
         return ["## Comptes annuels (SEC)", "", "- Pas de comptes SEC lisibles pour ce titre (société européenne, fonds, "
                 "ou normes comptables différentes) : le dire si la doctrine en a besoin.", ""]
 
+    def milliards(x):  # une petite société : 0,0007 et non 0,00, qui se lit « aucune vente »
+        return nb(x / 1e9, "{:.2f}" if abs(x) >= 1e8 or not x else "{:.4f}")
+
     def md(a, cle):
-        return nb(a[cle] / 1e9, "{:.2f}") if cle in a else "—"
+        return milliards(a[cle]) if cle in a else "—"
 
     l = ["## Comptes annuels (SEC, en milliards de dollars)", "",
          "| Exercice fini le | Déposé le | Ventes | Résultat d'exploitation | Bénéfice | Trésorerie libre | Fonds propres | Dette longue |",
          "|---|---|---|---|---|---|---|---|"]
     for a in ans:
-        libre = nb((a["flux"] - a["investissements"]) / 1e9, "{:.2f}") if {"flux", "investissements"} <= set(a) else "—"
+        libre = milliards(a["flux"] - a["investissements"]) if {"flux", "investissements"} <= set(a) else "—"
         l.append(f"| {a['fin']} | {a['depot']} | {md(a, 'ventes')} | {md(a, 'exploitation')} | {md(a, 'benefice')} | {libre} | "
                  f"{md(a, 'fonds_propres')} | {md(a, 'dette_longue')} |")
     n = [a.get("actions") for a in ans[-2:]]

@@ -10,6 +10,7 @@ from unittest import mock
 RACINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RACINE))
 import bot  # noqa: E402
+import mixte  # noqa: E402
 import reveil  # noqa: E402
 
 MAINTENANT = datetime(2026, 12, 21, 15, 0)
@@ -247,6 +248,34 @@ class TestReveilComplet(unittest.TestCase):
         self.assertEqual((vu["kw"]["effort"], ligne["effort"]), ("low", "low"))
         ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 6 $ ≥ 2 × 3 : arrêt, pas d'appel
         self.assertEqual((ligne["mode"], ligne["decision"]), ("arret", "erreur"))
+
+    def test_equipe_puis_relais_a_60_pct(self):
+        vus = []
+
+        def faux(prompt, types, modele, **kw):
+            vus.append((modele, kw["effort"], kw.get("equipe", False), kw["systeme"]))
+            if kw["systeme"] == reveil.SYSTEME_CRITIQUE:
+                return {"structured_output": {"objections": [], "non_verifie": ""}, "enquete": []}
+            return {"structured_output": {"decision": "ordres", "explication": "", "lecon": "", "carnet": "", "ordres": [ordre_rep()]},
+                    "enquete": ["AAPL"], "total_cost_usd": 0.95}
+
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_budget_jour_usd=3.0, reveils_budget_dates={}, reveils_econome_semaine="",
+                   reveils_equipe={"modele": "claude-opus-5-6", "effort": "medium", "relais_pct": 60})
+        ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, faux)
+        relecteur = (cfg["reveils_modele"], cfg["reveils_effort"], False, reveil.SYSTEME_CRITIQUE)  # le même dans les deux versions
+        agent = ("claude-opus-5-6", "medium", True, reveil.SYSTEME_EQUIPE)
+        self.assertEqual((vus[:2], set(vus)), ([agent, relecteur], {agent, relecteur}))
+        self.assertEqual(ligne["effort"], "medium")
+        vus.clear()
+        bot.faire_reveil("2 Value", ["x"], cfg, False, faux)  # 1,90 $, plus de 60 % de 3 $ : l'agent seul
+        self.assertEqual(vus[0], (cfg["reveils_modele"], cfg["reveils_effort"], False, reveil.SYSTEME_OUTILS))
+
+    def test_textes_equipe(self):
+        self.assertNotIn("lecteur", reveil.SYSTEME_EQUIPE + mixte.SYSTEME_EQUIPE)
+        for systeme in (reveil.SYSTEME_EQUIPE, mixte.SYSTEME_EQUIPE):
+            self.assertIn("`enqueteur`", systeme)
+        agents = [json.loads(o[o.index("--agents") + 1]) for o in (reveil.options_outils(bot.RACINE), reveil.options_outils(bot.RACINE, equipe=True))]
+        self.assertEqual([list(a) for a in agents], [["lecteur"], ["enqueteur"]])
 
     def test_erreur_de_claude_journalisee(self):
         def en_panne(*a, **k):

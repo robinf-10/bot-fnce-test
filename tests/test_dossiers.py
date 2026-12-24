@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from datetime import date
@@ -41,6 +42,10 @@ class TestComptes(unittest.TestCase):
     def test_rien_de_futur(self):
         a = dossiers.comptes_annuels(FAITS, au=date(2025, 6, 1))
         self.assertEqual([(x["fin"], x["ventes"]) for x in a], [("2023-12-31", 80e9), ("2024-12-31", 100e9)])
+
+    def test_petites_ventes_pas_arrondies_a_zero(self):
+        faits = json.loads(json.dumps(FAITS).replace("110000000000.0", "694980"))
+        self.assertIn("| 0.0007 |", "\n".join(dossiers.section_comptes(faits)))
 
     def test_sans_comptes(self):
         self.assertIn("Pas de comptes SEC", "\n".join(dossiers.section_comptes(None)))

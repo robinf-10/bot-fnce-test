@@ -117,6 +117,7 @@ CONFIG_DEFAUT = {
     "reveils_minutes_entre": 60,
     "reveils_modele": "claude-sonnet-5-6",  # identifiant exact : un alias changerait de modèle sans prévenir
     "reveils_effort": "high",  # 5.6 : medium par défaut ; en économe, low
+    "reveils_equipe": {},  # {"modele", "effort", "relais_pct"} : l'agent décide, un enquêteur par société ; vide : agent seul
     "reveils_mode": "complet",  # complet (outils) | econome (sans outils, petit modèle) | arret
     "reveils_modele_econome": "claude-haiku-5-5",
     "reveils_budget_jour_usd": 3.0,  # au-delà : econome ; au double : arret jusqu'au lendemain
@@ -843,6 +844,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         ordres, compte = situation()
         resume = next((r for r in lire_csv(COMPTES) if r["profil"] == profil), {})
         mode = reveil.mode_effectif(cfg, depense_du_jour(jour), maintenant)
+        modele_agent, effort_agent, equipe = reveil.version(cfg, depense_du_jour(jour), maintenant)
         textes = {"fiche": reveil.fiche(AGENTS, profil),
                   "regles": (AGENTS / "regles-communes.md").read_text(encoding="utf-8"),
                   "carnet": "\n".join(carnet(profil).read_text(encoding="utf-8").splitlines()[-15:])
@@ -869,15 +871,20 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         def demander(texte: str, schema: dict | None = None, systeme: str | None = None) -> dict:
             """Un appel, dans le budget et le temps qui restent au réveil ; tokens et coût s'ajoutent à la ligne."""
             if mode == "complet":
-                modele, ligne["effort"] = cfg["reveils_modele"], cfg["reveils_effort"]
-                options = {"systeme": systeme or reveil.SYSTEME_OUTILS, "outils": RACINE}
+                if systeme:  # le relecteur : toujours le même, quelle que soit la version de l'agent
+                    modele, effort, options = cfg["reveils_modele"], cfg["reveils_effort"], {"systeme": systeme, "outils": RACINE}
+                else:
+                    modele, effort = modele_agent, effort_agent
+                    options = {"systeme": reveil.SYSTEME_EQUIPE if equipe else reveil.SYSTEME_OUTILS, "outils": RACINE} | ({"equipe": True} if equipe else {})
+                    ligne["effort"] = effort
             else:
-                modele, ligne["effort"] = cfg["reveils_modele_econome"], "low"
+                modele, effort = cfg["reveils_modele_econome"], "low"
+                ligne["effort"] = effort
                 options = {"systeme": systeme or reveil.SYSTEME}
             reste = DELAI_REVEIL_S - (time.time() - debut)
             if reste < 30:
                 raise RuntimeError("plus assez de temps dans ce passage")
-            sortie = appeler(texte, list(TYPES), modele, schema_reponse=schema, effort=ligne["effort"], delai_s=min(900, reste),
+            sortie = appeler(texte, list(TYPES), modele, schema_reponse=schema, effort=effort, delai_s=min(900, reste),
                              budget_usd=max(0.01, cfg["reveils_budget_reveil_usd"] - ligne.get("cout_usd", 0)), **options)
             if systeme != reveil.SYSTEME_CRITIQUE:
                 enquete.update(sortie.get("enquete", []))
@@ -948,9 +955,10 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
             lire_csv(EXECUTIONS), [profil], cfg["mixte_depuis"]), maintenant.date(), cfg["part_pea_pct"], cfg["pea_depuis"],
             lire_csv(DIVIDENDES))[profil]
         mode = reveil.mode_effectif(cfg, depense_du_jour(maintenant.date()), maintenant)
+        modele, effort, equipe = reveil.version(cfg, depense_du_jour(maintenant.date()), maintenant)
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil, "mode": mode, "decision": "avis",
                  "evenements": f"{len(proposes)} ordre(s) de l'algo à examiner", "ordres_acceptes": 0,
-                 "effort": cfg["reveils_effort"]}
+                 "effort": effort}
         reponse = None
         try:
             if mode != "complet":
@@ -961,8 +969,8 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
                     textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
                 resume = next((r for r in lire_csv(COMPTES) if r["profil"] == profil), {})
                 sortie = appeler(mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant), [],
-                                 cfg["reveils_modele"], systeme=mixte.SYSTEME, schema_reponse=mixte.SCHEMA, outils=RACINE,
-                                 effort=cfg["reveils_effort"], budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900)
+                                 modele, systeme=mixte.SYSTEME_EQUIPE if equipe else mixte.SYSTEME, schema_reponse=mixte.SCHEMA, outils=RACINE,
+                                 effort=effort, budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900, **({"equipe": True} if equipe else {}))
                 compter(ligne, sortie)
                 reponse = lire_reponse(sortie)
         except Exception as e:
