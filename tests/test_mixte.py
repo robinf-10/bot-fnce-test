@@ -126,7 +126,8 @@ class TestCircuit(unittest.TestCase):
                     profil, _ = bot.A_REVEILLER.pop(0)
                     if profil == M:
                         prop = [o for o in bot.lire_csv(bot.ORDRES) if o["profil"] == M and o["statut"] == "propose"]
-                        bot.faire_reveil_mixte(M, cfg, False, lambda *a, **k: {"structured_output": {"avis": reponse(prop)}})
+                        bot.faire_reveil_mixte(M, cfg, False, lambda *a, **k: {"structured_output": {"avis": reponse(prop)}, "enquete": ["KO"],
+                                                                                        "fiches": [{"ticker": "KO", "fiche": "faits"}]})
 
     def compte(self, profil):
         r = next(r for r in bot.lire_csv(bot.COMPTES) if r["profil"] == profil)
@@ -148,6 +149,9 @@ class TestCircuit(unittest.TestCase):
         self.assertEqual(self.compte(M), self.compte(J))
         self.assertGreater(len(bot.lire_csv(bot.MIXTE)), 0)
         self.assertEqual({a["profil"] for a in bot.lire_csv(bot.MIXTE)}, {M})
+        r = json.loads(bot.REFLEXIONS.read_text().splitlines()[0])  # la fiche de l'enquêteur, retrouvée depuis l'avis par la même heure
+        self.assertEqual((r["profil"], r["etapes"][0]["quoi"], r["etapes"][0]["fiches"][0]["fiche"]), (M, "avis", "faits"))
+        self.assertIn(r["date_heure"], {a["date_heure"] for a in bot.lire_csv(bot.MIXTE)})
 
     def test_depart_officiel(self):
         """L'essai de décembre est archivé ; le jour dit, l'agent, l'algo et le mixte partent vides, avec la même somme."""

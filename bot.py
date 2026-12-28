@@ -1052,7 +1052,7 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil, "mode": mode, "decision": "avis",
                  "evenements": f"{len(proposes)} ordre(s) de l'algo à examiner", "ordres_acceptes": 0,
                  "effort": effort}
-        reponse, limite = None, False
+        reponse, limite, etapes, enquete = None, False, [], []
         try:
             if mode != "complet":
                 raise RuntimeError("budget du jour atteint : pas d'avis")
@@ -1061,10 +1061,14 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
                 for f in ACTUS.glob("*.md") if ACTUS.exists() else []:
                     textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
                 resume = next((r for r in lire_csv(COMPTES) if r["profil"] == profil), {})
+                commence = datetime.now().astimezone()
                 sortie = appeler_et_compter(
                     ligne, appeler, mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant), [],
                     modele, systeme=mixte.SYSTEME_EQUIPE if equipe else mixte.SYSTEME, schema_reponse=mixte.SCHEMA, outils=RACINE,
                     effort=effort, budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900, **({"equipe": True} if equipe else {}))
+                etapes = [{"quoi": "avis", "debut": commence.isoformat(timespec="seconds"),
+                           "fin": datetime.now().astimezone().isoformat(timespec="seconds"), "fiches": sortie.get("fiches", [])}]
+                enquete = sorted(set(sortie.get("enquete", [])))
                 reponse = lire_reponse(sortie)
         except Exception as e:
             limite = reveil.limite_atteinte(e)
@@ -1082,9 +1086,13 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
             ligne.update(ordres_acceptes=sum(a["part_gardee_pct"] > 0 for a in avis), duree_s=round(time.time() - debut),
                          explication=ligne.get("explication") or " | ".join(f"{a['ticker']} {a['avis']}" for a in avis)[:500])
             ajouter_csv(REVEILS, CHAMPS_REVEILS, [ligne])
+            if reponse:  # les avis sont dans mixte.csv ; ici, qui a cherché quoi, comme pour les agents
+                with REFLEXIONS.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({**{k: ligne.get(k, "") for k in ("date_heure", "profil", "decision", "explication", "modele", "effort")},
+                                        "enquete": enquete, "etapes": etapes}, ensure_ascii=False) + "\n")
             print(f"[mixte] {profil} : {len(avis)} avis, {len(freines)} frein(s), {ligne.get('cout_usd', '')} $")
             if sync:
-                git_push([ORDRES, REVEILS, MIXTE, *([ETAT] if limite else [])], f"mixte {profil} : {len(avis)} avis, {len(freines)} frein(s)")
+                git_push([ORDRES, REVEILS, REFLEXIONS, MIXTE, *([ETAT] if limite else [])], f"mixte {profil} : {len(avis)} avis, {len(freines)} frein(s)")
         return ligne
 
 
