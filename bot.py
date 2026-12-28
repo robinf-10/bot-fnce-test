@@ -861,6 +861,21 @@ def chercher_candidats(maintenant: datetime, etat: dict, cfg: dict) -> set[str]:
     return {c["ticker"] for c in gardes + neufs}
 
 
+def reporter_reveil(profil: str, evenements: list[str], maintenant: datetime) -> None:
+    """Limite Claude atteinte : le réveil n'a pas eu lieu. Son quota est rendu, ses événements reviennent en file, même pour
+    un autre jour, et aucun réveil ne part pendant une heure. À appeler sous VERROU_ORDRES."""
+    etat = lire_etat()
+    journal = etat.setdefault("journal_reveils", {})
+    if faits := journal.get("par_profil", {}).get(profil):
+        faits.pop()
+    journal["pause"] = (maintenant + timedelta(hours=1)).isoformat(timespec="seconds")
+    if evenements:
+        file = etat.setdefault("file_reveils", {})
+        file[profil] = [e if reveil.a_reporter(e) else f"{reveil.REPORTE} {maintenant.date().isoformat()} : {e}"
+                        for e in evenements] + file.get(profil, [])
+    ecrire_etat(etat)
+
+
 def depense_du_jour(jour: date) -> float:
     return sum(compta._f(r.get("cout_usd")) or 0 for r in lire_csv(REVEILS) if r["date_heure"][:10] == jour.isoformat())
 
@@ -936,7 +951,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         prompt, autorises = dossier([t for t in univers_du_profil(profil, cfg) if t not in set(large)])
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil,
                  "evenements": " | ".join(evenements)[:500], "ordres_acceptes": 0, "ordres_refuses": "", "mode": mode}
-        reponse = None
+        reponse, limite = None, False
         en_plus: list[str] = []
         enquete: set[str] = set()  # titres dont l'agent (pas le relecteur) a ouvert le dossier
 
@@ -975,8 +990,10 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 reponse, trace, en_plus = reveil.relire(dossier(proposes)[0], reponse, refus, list(TYPES), cours, demander, jour)
                 ligne["relecture"] = json.dumps(trace, ensure_ascii=False)
         except Exception as e:
-            ligne.update(decision="erreur", explication=str(e)[:300])
-            print(f"[reveil] {profil} : {e}", file=sys.stderr)
+            if limite := reveil.limite_atteinte(e):
+                reponse = None
+            ligne.update(decision="erreur", explication=("remis en file : " if limite else "") + str(e)[:300])
+            print(f"[reveil] {profil} : {ligne['explication']}", file=sys.stderr)
 
         with verrou(VERROU_ORDRES):
             if sync:
@@ -1000,6 +1017,8 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                              explication=shorten(str(reponse.get("explication", "")), 1500, placeholder=" …"),
                              lecon=shorten(str(reponse.get("lecon", "")), 300, placeholder=" …"),
                              previsions=json.dumps(reveil.previsions(reponse, acceptes), ensure_ascii=False))
+            if limite:
+                reporter_reveil(profil, evenements, maintenant)
             ligne["duree_s"] = round(time.time() - debut)
             ajouter_csv(REVEILS, CHAMPS_REVEILS, [ligne])
             if reponse:
@@ -1012,7 +1031,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                         "previsions": json.loads(ligne["previsions"])}, ensure_ascii=False) + "\n")
             print(f"[reveil] {profil} : {ligne['decision']}, {len(acceptes)} ordre(s), {ligne.get('cout_usd', '')} $")
             if sync:
-                git_push([ORDRES, REVEILS, REFLEXIONS, CARNETS], f"réveil {profil} : {ligne['decision']}, {len(acceptes)} ordre(s)")
+                git_push([ORDRES, REVEILS, REFLEXIONS, CARNETS, *([ETAT] if limite else [])], f"réveil {profil} : {ligne['decision']}, {len(acceptes)} ordre(s)")
         return ligne
 
 
@@ -1030,7 +1049,7 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil, "mode": mode, "decision": "avis",
                  "evenements": f"{len(proposes)} ordre(s) de l'algo à examiner", "ordres_acceptes": 0,
                  "effort": effort}
-        reponse = None
+        reponse, limite = None, False
         try:
             if mode != "complet":
                 raise RuntimeError("budget du jour atteint : pas d'avis")
@@ -1045,6 +1064,7 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
                     effort=effort, budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900, **({"equipe": True} if equipe else {}))
                 reponse = lire_reponse(sortie)
         except Exception as e:
+            limite = reveil.limite_atteinte(e)
             ligne.update(decision="erreur", explication=str(e)[:300])
             print(f"[mixte] {profil} : {e}", file=sys.stderr)
         with verrou(VERROU_ORDRES):
@@ -1054,12 +1074,14 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
             avis, freines = mixte.appliquer(reponse, profil, ordres, cours, maintenant, cfg["min_ordre_eur"])
             ecrire_csv(ORDRES, CHAMPS_ORDRES, ordres + freines)
             ajouter_csv(MIXTE, mixte.CHAMPS, avis)
+            if limite:  # les ordres passent, donc rien à remettre en file : seulement la pause et le quota rendu
+                reporter_reveil(profil, [], maintenant)
             ligne.update(ordres_acceptes=sum(a["part_gardee_pct"] > 0 for a in avis), duree_s=round(time.time() - debut),
                          explication=ligne.get("explication") or " | ".join(f"{a['ticker']} {a['avis']}" for a in avis)[:500])
             ajouter_csv(REVEILS, CHAMPS_REVEILS, [ligne])
             print(f"[mixte] {profil} : {len(avis)} avis, {len(freines)} frein(s), {ligne.get('cout_usd', '')} $")
             if sync:
-                git_push([ORDRES, REVEILS, MIXTE], f"mixte {profil} : {len(avis)} avis, {len(freines)} frein(s)")
+                git_push([ORDRES, REVEILS, MIXTE, *([ETAT] if limite else [])], f"mixte {profil} : {len(avis)} avis, {len(freines)} frein(s)")
         return ligne
 
 

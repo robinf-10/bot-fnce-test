@@ -42,6 +42,8 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
    - `econome` : sans outils, petit modèle (`reveils_modele_econome`) ; `arret` : aucun réveil.
    - Garde-fou : au-delà de `reveils_budget_jour_usd` dépensés dans la journée, passage en `econome` ;
      au double, `arret` jusqu'au lendemain. Chaque réveil est plafonné à `reveils_budget_reveil_usd`.
+   - Limite de l'abonnement Claude atteinte : le réveil revient en file, même pour le jour de Bourse suivant, son quota est rendu et
+     aucun réveil ne part pendant une heure. Pour un mixte, les ordres de l'algo passent sans avis.
    - `reveils_econome_semaine` ("08:00-19:00") : en semaine sur cette plage, `complet` devient `econome`.
    **Garde-fous sans IA** :
    - `arret_general` (`true`) : plus aucun ordre ni réveil, algos compris, dès le passage suivant ; cours, comptes et bilan continuent.

@@ -12,6 +12,7 @@ RACINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RACINE))
 import bot  # noqa: E402
 import mixte  # noqa: E402
+import reveil  # noqa: E402
 
 PARIS = ZoneInfo("Europe/Paris")
 M, J = "2 Value (mixte)", "2 Value (jumeau)"
@@ -130,6 +131,14 @@ class TestCircuit(unittest.TestCase):
     def compte(self, profil):
         r = next(r for r in bot.lire_csv(bot.COMPTES) if r["profil"] == profil)
         return {k: v for k, v in r.items() if k != "profil"}
+
+    def test_limite_claude_les_ordres_passent_et_les_reveils_font_une_pause(self):
+        self.jouer(date(2026, 12, 21), 3, lambda p: [])
+        limite = mock.Mock(side_effect=reveil.EchecClaude("", {"result": "You've hit your 5-hour limit · resets 1:30am"}))
+        self.jouer(date(2027, 1, 4), 1, limite)
+        journal = bot.lire_etat()["journal_reveils"]
+        self.assertEqual((limite.call_count, journal["pause"][:16], journal["par_profil"][M]), (1, "2027-01-04T10:40", []))
+        self.assertEqual({o["statut"] for o in bot.lire_csv(bot.ORDRES) if o["profil"] == M}, {"execute"})
 
     def test_depart_copie_puis_identique_si_l_agent_confirme(self):
         self.jouer(date(2026, 12, 21), 3, lambda p: [])

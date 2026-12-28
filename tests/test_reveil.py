@@ -3,7 +3,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -201,7 +201,7 @@ class TestReveilComplet(unittest.TestCase):
         (d / "prix.csv").write_text("ticker,cours_eur\nAAPL,190\n")
         (d / "ordres.csv").write_text(",".join(bot.CHAMPS_ORDRES) + "\n")
         noms = {k: getattr(bot, k) for k in ("ORDRES", "EXECUTIONS", "PRIX", "VERSEMENTS", "COMPTES", "NOTES",
-                                            "REVEILS", "REFLEXIONS", "CANDIDATS", "ACTUS", "VERROU_ORDRES", "VERROU_REVEIL", "CARNETS")}
+                                            "REVEILS", "REFLEXIONS", "ETAT", "CANDIDATS", "ACTUS", "VERROU_ORDRES", "VERROU_REVEIL", "CARNETS")}
         self.patch = mock.patch.multiple(bot, AGENTS=self.tmp / "agents",
                                          **{k: d / v.name for k, v in noms.items()})
         self.patch.start()
@@ -209,6 +209,51 @@ class TestReveilComplet(unittest.TestCase):
     def tearDown(self):
         self.patch.stop()
         shutil.rmtree(self.tmp)
+
+    # la vraie réponse du 23/12/2026 : le réveil de Small caps, à 22 h 55, a été perdu
+    LIMITE = reveil.EchecClaude("claude a échoué (1) : ", {"api_error_status": 429, "result": "You've hit your 5-hour limit · resets 1:30am"})
+
+    def rater(self, evenements, appeler, profil="2 Value"):
+        """Un réveil lancé puis raté ; rend l'état écrit et la ligne du journal."""
+        fait = datetime.now().astimezone().isoformat(timespec="seconds")
+        bot.ecrire_etat({"file_reveils": {}, "file_jour": fait[:10], "journal_reveils": {"jour": fait[:10], "par_profil": {profil: [fait]}}})
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_econome_semaine="")
+        return bot.faire_reveil(profil, evenements, cfg, False, appeler), bot.lire_etat()
+
+    def test_limite_claude_remet_en_file(self):
+        ligne, etat = self.rater(["Alerte : AAPL", reveil.DEMARRAGE], mock.Mock(side_effect=self.LIMITE))
+        self.assertEqual(ligne["decision"], "erreur")
+        self.assertIn("remis en file", ligne["explication"])
+        self.assertEqual(etat["journal_reveils"]["par_profil"]["2 Value"], [])  # le quota du profil est rendu
+        file, journal, ici = etat["file_reveils"], etat["journal_reveils"], datetime.now().astimezone()
+        self.assertTrue(file["2 Value"][0].endswith("Alerte : AAPL"))
+        self.assertEqual(file["2 Value"][1], reveil.DEMARRAGE)
+        cfg = dict(bot.CONFIG_DEFAUT)
+        self.assertIsNone(reveil.prochain({"3 Croissance": ["x"]}, dict(journal), ici, cfg))  # la limite vaut pour tous
+        # le lendemain, la file garde tout, et un second échec n'allonge pas l'événement
+        demain = bot.file_du_jour(etat, ici + timedelta(days=1), {}, [])
+        self.assertEqual(len(demain["2 Value"]), 2)
+        self.assertEqual(reveil.prochain(demain, journal, ici + timedelta(days=1), cfg), "2 Value")
+        self.assertEqual(self.rater(demain["2 Value"], mock.Mock(side_effect=self.LIMITE))[1]["file_reveils"], demain)
+
+    def test_la_pause_finit(self):
+        ici = MAINTENANT
+        journal = {"jour": ici.date().isoformat(), "par_profil": {}, "pause": (ici + timedelta(minutes=60)).isoformat()}
+        self.assertIsNone(reveil.prochain({"2 Value": ["x"]}, journal, ici + timedelta(minutes=59), bot.CONFIG_DEFAUT))
+        self.assertEqual(reveil.prochain({"2 Value": ["x"]}, journal, ici + timedelta(minutes=60), bot.CONFIG_DEFAUT), "2 Value")
+
+    def test_une_autre_panne_ne_revient_pas_en_file(self):
+        for panne in (RuntimeError("réponse vide"), reveil.EchecClaude("claude a échoué (1) : error_max_budget_usd", {"subtype": "error_max_budget_usd"})):
+            _, etat = self.rater(["x"], mock.Mock(side_effect=panne))
+            self.assertEqual((etat["file_reveils"], "pause" in etat["journal_reveils"]), ({}, False))
+
+    def test_limite_pendant_la_correction(self):
+        """Des objections restent sans réponse : aucun ordre ne passe, donc tout le réveil est à refaire."""
+        rep = {"decision": "ordres", "explication": "", "lecon": "", "carnet": "", "reflexion": {}, "ordres": [ordre_rep()]}
+        appels = mock.Mock(side_effect=[{"structured_output": rep, "enquete": ["AAPL"]},
+                                        {"structured_output": {"objections": [{"ticker": "AAPL", "sujet": "fait", "gravite": "bloquante", "objection": "chiffre faux", "preuve": "x"}], "non_verifie": ""}}, self.LIMITE])
+        ligne, etat = self.rater(["Alerte : AAPL"], appels)
+        self.assertEqual((appels.call_count, ligne["ordres_acceptes"], list(etat["file_reveils"])), (3, 0, ["2 Value"]))
 
     def test_reponse_vide_journalisee_en_erreur(self):
         cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_econome_semaine="")

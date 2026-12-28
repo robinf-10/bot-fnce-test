@@ -38,6 +38,7 @@ DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'e
              "si ton carnet parle de positions que tu n'as plus, c'était l'essai de décembre. Investis ta "
              "liquidité selon ta doctrine (ou garde-la, si ta doctrine le justifie).")
 VERSEMENT = "Versement"
+REPORTE = "Reporté du"  # réveil bloqué par la limite de l'abonnement Claude
 # Lecture de pages limitée à ces sites : une page piégée ne peut pas faire sortir les données ailleurs
 SITES = ("finance.yahoo.com", "sec.gov", "ecb.europa.eu", "federalreserve.gov", "marketwatch.com", "cnbc.com",
          "reuters.com", "lesechos.fr", "boursorama.com", "zonebourse.com", "investing.com", "wikipedia.org",
@@ -182,18 +183,21 @@ def choisir(executions: list[dict], alertes: list[dict], ordres: list[dict], com
 
 
 def a_reporter(evenement: str) -> bool:
-    """Le réveil de départ et celui du versement ne se perdent pas : l'algo, lui, investit toujours son argent."""
-    return evenement == DEMARRAGE or evenement.startswith(VERSEMENT)
+    """Le réveil de départ et celui du versement ne se perdent pas : l'algo, lui, investit toujours son argent.
+    Un réveil que la limite Claude a empêché non plus : l'agent n'a rien pu décider."""
+    return evenement == DEMARRAGE or evenement.startswith((VERSEMENT, REPORTE))
 
 
 def prochain(file: dict[str, list[str]], journal: dict, maintenant: datetime, cfg: dict) -> str | None:
     """Le profil à réveiller maintenant, en respectant les quotas ; None sinon.
 
-    journal = {"jour": "AAAA-MM-JJ", "par_profil": {profil: [horodatages ISO]}}.
+    journal = {"jour": "AAAA-MM-JJ", "par_profil": {profil: [horodatages ISO]}, "pause": horodatage ISO de reprise, après une limite Claude}.
     """
     if journal.get("jour") != maintenant.date().isoformat():
         journal.clear()
         journal.update({"jour": maintenant.date().isoformat(), "par_profil": {}})
+    if "pause" in journal and maintenant < datetime.fromisoformat(journal["pause"]):
+        return None
     faits = journal["par_profil"]
     if sum(len(v) for v in faits.values()) >= cfg["reveils_max_par_jour"]:
         return None
@@ -602,6 +606,8 @@ def relire(dossier: str, reponse: dict, refus: list[str], types: list[str], cour
         trace["erreur"] = f"correction : {e}"[:300]
         if not trace["objections"]:
             return reponse, trace, []
+        if limite_atteinte(e):
+            raise  # rien ne passerait : tout le réveil est à refaire
         return {"decision": "erreur", "explication": "Objections restées sans réponse : aucun ordre passé.",
                 "ordres": []}, trace, []
     trace["reponses"] = finale.get("reponses", [])
@@ -656,6 +662,11 @@ class EchecClaude(RuntimeError):
     def __init__(self, message: str, sortie: dict):
         super().__init__(message)
         self.sortie = sortie
+
+
+def limite_atteinte(e: Exception) -> bool:
+    """L'abonnement Claude (partagé avec d'autres usages) est à sa limite de 5 h ou de la semaine ; le budget d'un appel n'en est pas une."""
+    return isinstance(e, EchecClaude) and (e.sortie.get("api_error_status") == 429 or "hit your" in f"{e} {e.sortie.get('result')}")
 
 
 def appeler_claude(prompt: str, types: list[str], modele: str, systeme: str = SYSTEME,
