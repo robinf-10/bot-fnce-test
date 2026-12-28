@@ -954,6 +954,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         reponse, limite = None, False
         en_plus: list[str] = []
         enquete: set[str] = set()  # titres dont l'agent (pas le relecteur) a ouvert le dossier
+        etapes: list[dict] = []  # qui a travaillé, quand, et la fiche de chaque enquêteur : pour le journal, rien ne s'en sert pour décider
 
         def demander(texte: str, schema: dict | None = None, systeme: str | None = None) -> dict:
             """Un appel, dans le budget et le temps qui restent au réveil ; tokens et coût s'ajoutent à la ligne."""
@@ -968,13 +969,15 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 modele, effort = cfg["reveils_modele_econome"], "low"
                 ligne["effort"] = effort
                 options = {"systeme": systeme or reveil.SYSTEME}
-            reste = DELAI_REVEIL_S - (time.time() - debut)
+            commence, reste = datetime.now().astimezone(), DELAI_REVEIL_S - (time.time() - debut)
             if reste < 30:
                 raise RuntimeError("plus assez de temps dans ce passage")
             sortie = appeler_et_compter(ligne, appeler, texte, list(TYPES), modele, schema_reponse=schema, effort=effort, delai_s=min(900, reste),
                                         budget_usd=max(0.01, cfg["reveils_budget_reveil_usd"] - ligne.get("cout_usd", 0)), **options)
             if systeme != reveil.SYSTEME_CRITIQUE:
                 enquete.update(sortie.get("enquete", []))
+            etapes.append({"quoi": "relit" if systeme else "tranche" if schema else "decide", "debut": commence.isoformat(timespec="seconds"),
+                           "fin": datetime.now().astimezone().isoformat(timespec="seconds"), "fiches": sortie.get("fiches", [])})
             # après le coût : une réponse hors schéma (possible avec 5.6) compte quand même dans le budget du jour
             return lire_reponse(sortie)
 
@@ -1028,7 +1031,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                         "evenements": evenements, "enquete": sorted(enquete), "reflexion": reponse.get("reflexion", {}),
                         "ordres": [{k: o[k] for k in ("id", "type", "ticker", "raison")} for o in acceptes],
                         "refus": en_plus + refus, "relecture": json.loads(ligne.get("relecture") or "null"),
-                        "previsions": json.loads(ligne["previsions"])}, ensure_ascii=False) + "\n")
+                        "previsions": json.loads(ligne["previsions"]), "etapes": etapes}, ensure_ascii=False) + "\n")
             print(f"[reveil] {profil} : {ligne['decision']}, {len(acceptes)} ordre(s), {ligne.get('cout_usd', '')} $")
             if sync:
                 git_push([ORDRES, REVEILS, REFLEXIONS, CARNETS, *([ETAT] if limite else [])], f"réveil {profil} : {ligne['decision']}, {len(acceptes)} ordre(s)")

@@ -214,7 +214,7 @@ class Test6Couverture(unittest.TestCase):
 
 class Test7Cout(unittest.TestCase):
     def test_un_appel_rate_compte_dans_le_budget(self):
-        rate = mock.Mock(returncode=1, stderr="", stdout=json.dumps({"subtype": "error_max_budget_usd", "total_cost_usd": .75, "usage": {"output_tokens": 9}}))
+        rate = mock.Mock(returncode=1, stderr="", stdout=json.dumps({"type": "result", "subtype": "error_max_budget_usd", "total_cost_usd": .75, "usage": {"output_tokens": 9}}))
         ligne = {"cout_usd": .1}
         with mock.patch("reveil.subprocess.run", return_value=rate), self.assertRaisesRegex(RuntimeError, "error_max_budget_usd"):
             bot.appeler_et_compter(ligne, reveil.appeler_claude, "p", [], "m")

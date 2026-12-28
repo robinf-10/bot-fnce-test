@@ -33,6 +33,7 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
    (le serveur note chaque dossier ouvert). Sans outils, donc en mode `econome`, il ne peut pas acheter.
    **Journal de réflexion** (`data/reflexions.jsonl`) : ce qui a déclenché la décision, les faits et leur source, l'option
    écartée, ce qui ferait changer d'avis. C'est l'explication de l'agent, à comparer plus tard au résultat.
+   `etapes` y garde qui a travaillé, à quelle heure, et la fiche de chaque enquêteur ; rien ne s'en sert pour décider.
    **Modes** (`reveils_mode`, ou `python bot.py --mode complet|econome|arret`) :
    - `complet` : l'agent enquête en lecture seule : recherche web, pages d'une liste de sites financiers,
      et `outils_mcp.py` (`societe` : dossier d'un titre, écrit par `dossiers.py` : valorisation, cours

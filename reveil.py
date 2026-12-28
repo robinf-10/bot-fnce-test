@@ -683,9 +683,48 @@ def appeler_claude(prompt: str, types: list[str], modele: str, systeme: str = SY
     return sortie
 
 
+def fiches_des_enqueteurs(evenements: list[dict]) -> list[dict]:
+    """Ce que chaque enquêteur a reçu et rendu, avec les heures : [{"ticker", "question", "debut", "fin", "fiche"}]."""
+    def heure(e):
+        return datetime.fromisoformat(e["timestamp"]).astimezone().isoformat(timespec="seconds")
+
+    fiches: dict[str, dict] = {}
+    for e in evenements:
+        contenu = (e.get("message") or {}).get("content")
+        for c in contenu if isinstance(contenu, list) else []:
+            parent = e.get("parent_tool_use_id")
+            if c.get("type") == "tool_use" and not parent and c["input"].get("subagent_type") == "enqueteur":
+                fiches[c["id"]] = {"ticker": "", "question": c["input"].get("prompt", "")[:1000], "debut": heure(e), "fin": "", "fiche": ""}
+            elif c.get("type") == "tool_use" and parent in fiches and c["name"] == "mcp__bourse__societe":
+                fiches[parent]["ticker"] = fiches[parent]["ticker"] or c["input"].get("ticker", "")
+            elif c.get("type") == "tool_result" and c.get("tool_use_id") in fiches:
+                rendu = e.get("tool_use_result")
+                fiches[c["tool_use_id"]].update(fin=heure(e), fiche="\n".join(
+                    x.get("text", "") for x in rendu.get("content") or [])[:4000] if isinstance(rendu, dict) else "")
+    return list(fiches.values())
+
+
+def lire_flux(texte: str) -> dict:
+    """La réponse de `claude --output-format stream-json` (un événement par ligne, le dernier `result`), plus les `fiches` des enquêteurs."""
+    evenements = []
+    for ligne in texte.split("\n"):  # pas splitlines : une page web peut contenir un autre séparateur de lignes
+        try:
+            evenements.append(json.loads(ligne))
+        except ValueError:
+            continue
+    evenements = [e for e in evenements if isinstance(e, dict)]
+    sortie = next((e for e in reversed(evenements) if e.get("type") == "result"), {})
+    try:
+        sortie["fiches"] = fiches_des_enqueteurs(evenements)
+    except Exception as e:  # une trace illisible ne doit pas coûter la décision
+        print(f"[reveil] fiches des enquêteurs illisibles : {type(e).__name__}", file=sys.stderr)
+        sortie["fiches"] = []
+    return sortie
+
+
 def _lancer(prompt, types, modele, systeme, schema_reponse, outils: list[str], budget_usd, effort, delai_s) -> dict:
     cmd = ["claude", "-p", *outils, "--model", modele,
-           "--output-format", "json", "--no-session-persistence", "--strict-mcp-config",
+           "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--strict-mcp-config",
            "--setting-sources", "project", "--system-prompt", systeme,
            "--json-schema", json.dumps(schema_reponse or schema(types))]
     if budget_usd:
@@ -694,10 +733,7 @@ def _lancer(prompt, types, modele, systeme, schema_reponse, outils: list[str], b
         cmd += ["--effort", effort]
     r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=delai_s)
     if r.returncode != 0:
-        try:  # la cause (quota, budget de l'appel) est le plus souvent dans la réponse, pas dans stderr
-            s = json.loads(r.stdout)
-            cause = f"{s.get('subtype', '')} {s.get('result') or ''}"
-        except (ValueError, AttributeError):
-            s, cause = {}, ""
+        s = lire_flux(r.stdout)
+        cause = f"{s.get('subtype', '')} {s.get('result') or ''}"  # quota, budget de l'appel : le plus souvent dans la réponse, pas dans stderr
         raise EchecClaude(f"claude a échoué ({r.returncode}) : {(r.stderr.strip() or cause.strip())[:300]}", s)
-    return json.loads(r.stdout)
+    return lire_flux(r.stdout)

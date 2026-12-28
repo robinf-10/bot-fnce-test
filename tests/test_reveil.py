@@ -74,7 +74,7 @@ class TestQuotas(unittest.TestCase):
 
 class TestAppel(unittest.TestCase):
     def test_modele_et_effort_transmis(self):
-        fini = mock.Mock(returncode=0, stdout='{"result": "{}"}')
+        fini = mock.Mock(returncode=0, stdout='{"type": "result", "result": "{}"}')
         with mock.patch("reveil.subprocess.run", return_value=fini) as run:
             reveil.appeler_claude("p", ["ACHAT_MARCHE"], "claude-sonnet-5-6", effort="high")
         cmd = run.call_args.args[0]
@@ -85,9 +85,29 @@ class TestAppel(unittest.TestCase):
         def faux_run(cmd, **kw):
             env = json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]["bourse"]["env"]
             Path(env["BOT_ENQUETE"]).write_text("AAPL\nVTV\n")
-            return mock.Mock(returncode=0, stdout='{"result": "{}"}')
+            return mock.Mock(returncode=0, stdout='{"type": "result", "result": "{}"}')
         with mock.patch("reveil.subprocess.run", side_effect=faux_run):
             self.assertEqual(reveil.appeler_claude("p", ["ACHAT_MARCHE"], "m", outils=RACINE)["enquete"], ["AAPL", "VTV"])
+
+    def test_fiches_des_enqueteurs_lues_dans_le_flux(self):
+        def ev(genre, contenu, seconde, parent=None, **k):
+            return {"type": genre, "parent_tool_use_id": parent, "timestamp": f"2026-12-28T16:00:{seconde:02}.123Z", "message": {"content": contenu}, **k}
+        flux = [ev("assistant", [{"type": "tool_use", "id": "a", "name": "Agent", "input": {"subagent_type": "enqueteur", "prompt": "KO : dividende ?"}}], 1),
+                ev("assistant", [{"type": "tool_use", "id": "b", "name": "Agent", "input": {"subagent_type": "enqueteur", "prompt": "PG : dette ?"}}], 2),
+                ev("assistant", [{"type": "tool_use", "id": "x", "name": "mcp__bourse__societe", "input": {"ticker": "KO"}}], 3, "a"),
+                ev("user", [{"type": "tool_result", "tool_use_id": "x", "content": "dossier"}], 4, "a"),
+                ev("user", [{"type": "tool_result", "tool_use_id": "a", "content": "avec l'emballage"}], 9,
+                   tool_use_result={"content": [{"type": "text", "text": "payé\u2028deux fois"}]}),
+                {"type": "result", "result": "{}", "total_cost_usd": .1}]
+        s = reveil.lire_flux("pas du JSON\n" + "\n".join(json.dumps(e, ensure_ascii=False) for e in flux) + "\n")
+        ko, pg = s["fiches"]
+        self.assertEqual((s["total_cost_usd"], ko["ticker"], ko["question"], ko["fiche"]), (.1, "KO", "KO : dividende ?", "payé\u2028deux fois"))
+        self.assertEqual((datetime.fromisoformat(ko["fin"]) - datetime.fromisoformat(ko["debut"])).seconds, 8)
+        self.assertEqual((pg["ticker"], pg["fin"], pg["fiche"]), ("", "", ""))  # enquêteur jamais revenu
+
+    def test_fiches_illisibles_ne_coutent_pas_la_decision(self):
+        flux = '{"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}\n{"type": "result", "result": "{}"}'
+        self.assertEqual(reveil.lire_flux(flux), {"type": "result", "result": "{}", "fiches": []})
 
 
 class TestValider(unittest.TestCase):
@@ -288,6 +308,7 @@ class TestReveilComplet(unittest.TestCase):
         r = json.loads((self.tmp / "data" / "reflexions.jsonl").read_text().splitlines()[0])
         self.assertEqual((r["reflexion"]["declencheur"], r["enquete"]), ("baisse de 6 %", ["AAPL"]))  # sans celle du relecteur
         self.assertEqual([o["ticker"] for o in r["ordres"]], ["AAPL"])
+        self.assertEqual([e["quoi"] for e in r["etapes"]], ["decide", "relit", "tranche"])
         self.assertEqual(vu["kw"]["outils"], bot.RACINE)  # mode complet : outils donnés
         self.assertEqual(vu["kw"]["effort"], "high")
         self.assertIn("résultats le 27/01", bot.carnet("2 Value").read_text())
