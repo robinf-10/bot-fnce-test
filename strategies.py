@@ -362,15 +362,24 @@ def cibles_du_jour(strat: dict, compte: dict, jour: date, historique,
 # ---------- stops ----------
 
 def resume_ajouter(resume: dict, e: dict) -> None:
-    """Tient, par ticker, la quantité et le coût des achats et la dernière prise de bénéfice : le backtest le met
-    à jour à chaque exécution au lieu de relire tout le journal chaque jour (c'était 60 % du temps de calcul)."""
+    """Tient, par ticker du compte-titres (les stops ne vendent que là), la quantité et le coût de ce qui reste et la dernière prise de
+    bénéfice : le backtest le met à jour à chaque exécution au lieu de relire tout le journal chaque jour (c'était 60 % du temps
+    de calcul). Un titre entièrement vendu est oublié : son rachat repart du nouveau prix."""
+    if (e.get("enveloppe") or "CTO").strip().upper() == "PEA":
+        return
     r = resume.setdefault(e["ticker"], {"q": 0, "cout": 0, "tp": None})
     if e["operation"] == "Achat":
         r["q"] += float(e["quantite"])
         r["cout"] += float(e["montant_eur"]) + float(e["frais_eur"] or 0)
-    elif e["operation"] == "Vente" and str(e.get("raison", "")).startswith("bot : prise de bénéfice"):
-        if r["tp"] is None or e["date_heure"] > r["tp"]["date_heure"]:
-            r["tp"] = e
+        return
+    reste = r["q"] - float(e["quantite"])
+    if reste <= 1e-6:
+        del resume[e["ticker"]]
+        return
+    r["cout"] *= reste / r["q"]
+    r["q"] = reste
+    if str(e.get("raison", "")).startswith("bot : prise de bénéfice"):
+        r["tp"] = e
 
 
 def resume_stops(executions: list[dict], profil: str) -> dict:

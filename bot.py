@@ -18,6 +18,7 @@ import csv
 import fcntl
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -63,6 +64,7 @@ REVEILS = DATA / "reveils.csv"
 REFLEXIONS = DATA / "reflexions.jsonl"  # le journal de réflexion : une ligne JSON par réveil
 MIXTE = DATA / "mixte.csv"  # chaque avis de l'agent sur un ordre de l'algo
 DIVIDENDES = DATA / "dividendes.csv"  # par part, au jour du détachement ; compta.py les verse à qui détenait le titre
+DIVISIONS = DATA / "divisions.csv"  # divisions d'actions des titres suivis ; `lire_journal` convertit les lignes d'avant
 CANDIDATS = DATA / "candidats.json"  # petites valeurs avec une annonce officielle datée
 ESSAI = DATA / "essai"  # les comptes d'avant le départ officiel
 CARNETS = DATA / "carnets"  # un carnet par agent : ce qu'il veut retrouver au réveil suivant
@@ -87,6 +89,7 @@ CHAMPS_COMPTES = ["profil", "verse_eur", "liquidite_eur", "positions_eur", "tota
 CHAMPS_POSITIONS = ["profil", "enveloppe", "ticker", "quantite", "cours_eur", "valeur_eur", "investi_net_eur", "plus_value_eur"]
 CHAMPS_HISTO = ["date", "ticker", "cours_eur"]
 CHAMPS_DIVIDENDES = ["date", "ticker", "montant_eur"]
+CHAMPS_DIVISIONS = ["date", "ticker", "ratio"]
 CHAMPS_REVEILS = ["date_heure", "profil", "evenements", "decision", "ordres_acceptes", "ordres_refuses",
                   "explication", "lecon", "tokens_entree", "tokens_sortie", "cout_usd", "duree_s", "mode", "previsions",
                   "modele", "effort", "relecture"]
@@ -153,6 +156,11 @@ def lire_csv(chemin: Path) -> list[dict]:
         return []
     with chemin.open(newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))
+
+
+def lire_journal(chemin: Path) -> list[dict]:
+    """Exécutions, cours du soir, dividendes ou avis, comptés en parts d'aujourd'hui (divisions d'actions)."""
+    return compta.ajuster_divisions(lire_csv(chemin), lire_csv(DIVISIONS))
 
 
 def ecrire_csv(chemin: Path, champs: list[str], lignes: list[dict]) -> None:
@@ -282,26 +290,28 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
 
     Un seul téléchargement groupé pour tous les cours (bougies journalières : la dernière
     est le cours du moment pendant la séance). La devise de chaque ticker est demandée
-    une seule fois puis gardée dans `devises`.
+    une seule fois puis gardée dans `devises` ; tant que Yahoo ne la donne pas, le titre n'a pas de cours.
+    `divisions` ({jour: ratio}) n'est là que si le titre vient d'être divisé.
     """
     import yfinance as yf  # import ici pour que les tests tournent sans réseau
 
     for t in tickers:
         if t not in devises:
             try:
-                devises[t] = yf.Ticker(t).info.get("currency") or "EUR"
+                if d := yf.Ticker(t).info.get("currency"):
+                    devises[t] = d
             except Exception as e:
                 print(f"[devise] {t} : {e}", file=sys.stderr)
     paires = {}
     for t in tickers:
-        d = devises.get(t, "EUR")
+        d = devises.get(t, "")
         d = "GBP" if d in ("GBp", "GBX") else d.upper()
-        if d != "EUR":
+        if d and d != "EUR":
             paires[d] = f"{d}EUR=X"
 
     tout = sorted(set(tickers) | set(paires.values()))
     df = yf.download(tout, period="5d", interval="1d", progress=False,
-                     auto_adjust=False, group_by="ticker", threads=True)
+                     auto_adjust=False, actions=True, group_by="ticker", threads=True)
 
     def deux_derniers(t: str) -> tuple[float, float | None, str, str] | None:
         try:
@@ -327,7 +337,7 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
     resultats = {}
     for t in tickers:
         v = deux_derniers(t)
-        brut_devise = devises.get(t, "EUR")
+        brut_devise = devises.get(t, "")
         d = "GBP" if brut_devise in ("GBp", "GBX") else brut_devise.upper()
         if not v or d not in taux:
             print(f"[cours] {t} : pas de cours", file=sys.stderr)
@@ -342,7 +352,26 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
             "jour": jour,
             "jour_veille": jour_veille,
         }
+        if "Stock Splits" in df[t] and (d := {str(j)[:10]: float(x) for j, x in df[t]["Stock Splits"].dropna().items() if x > 0}):
+            resultats[t]["divisions"] = d
     return resultats
+
+
+def divisions_nouvelles(cours: dict[str, dict], connues: list[dict]) -> list[dict]:
+    """shortcut: vues sur 5 jours de Bourse ; une panne du bot plus longue pendant une division demande d'ajouter la ligne à la main."""
+    deja = {(d["date"], d["ticker"]) for d in connues}
+    return [{"date": j, "ticker": t, "ratio": x} for t, i in sorted(cours.items()) for j, x in i.get("divisions", {}).items() if (j, t) not in deja]
+
+
+def ecarter_cours_divises(cours: dict[str, dict], historique: list[dict]) -> None:
+    """Une clôture passée qui n'est plus celle relevée ce soir-là : Yahoo a déjà divisé les cours sans annoncer la division.
+    Le titre attend l'annonce, sinon son stop vendrait à tort (en place)."""
+    vus = {(h["ticker"], h["date"]): compta._f(h["cours_eur"]) for h in historique}
+    for t, i in list(cours.items()):
+        releve, veille = vus.get((t, i["jour_veille"])), i["cloture_veille_eur"]
+        if releve and veille and not 1 / 1.3 <= veille / releve <= 1.3:
+            print(f"[cours] {t} : clôture du {i['jour_veille']} changée depuis, cours écarté", file=sys.stderr)
+            del cours[t]
 
 
 def completer_veilles(cours: dict[str, dict], historique: list[dict]) -> None:
@@ -499,10 +528,14 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
             o["statut"] = "erreur_quantite"
             continue
         quantite = round(quantite, 6)
-        montant = round(quantite * prix, 2)
-        frais = round(montant * (fiscalite.cout_achat_pct(o["ticker"].strip(), aujourd_hui, frais_pct)
-                                 if operation == "Achat" else frais_pct) / 100, 2)
+        cout_pct = fiscalite.cout_achat_pct(o["ticker"].strip(), aujourd_hui, frais_pct) if operation == "Achat" else frais_pct
         enveloppe = (o.get("enveloppe") or "CTO").strip().upper()
+        if operation == "Vente" and comptes and o["profil"] in comptes:
+            detenu = compta.poche(comptes[o["profil"]], enveloppe)["positions"].get(o["ticker"].strip(), {}).get("quantite", 0)
+            if 1e-9 < abs(detenu - quantite) <= 1e-6:
+                quantite = detenu  # après une division, la ligne a plus de 6 décimales : tout vendre, sans laisser de miette
+        montant = round(quantite * prix, 2)
+        frais = round(montant * cout_pct / 100, 2)
         if comptes is not None:
             erreur = compta.verifier_ordre(comptes, o["profil"], operation, o["ticker"].strip(),
                                            quantite, montant + frais, enveloppe)
@@ -510,6 +543,14 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
                     v["profil"] == o["profil"] and v["type"] == "VENTE_MARCHE" and v["statut"] == "ouvert"
                     and v["ticker"].strip() in fermes for v in ordres):
                 continue  # l'argent viendra d'une vente qui attend l'ouverture d'une autre Bourse
+            if erreur == "erreur_liquidite" and type_ordre == "ACHAT_MARCHE" and montant_vise and str(o.get("raison", "")).startswith("bot :"):
+                # les ventes ont rapporté un peu moins que prévu : l'algo achète avec ce qui reste (un centime de marge pour les arrondis)
+                reste = (compta.poche(comptes[o["profil"]], enveloppe)["liquidite"] - 0.01) / (1 + cout_pct / 100)
+                if reste >= CONFIG_DEFAUT["min_ordre_eur"]:
+                    quantite = int(reste / prix * 1e6) / 1e6
+                    montant = round(quantite * prix, 2)
+                    frais = round(montant * cout_pct / 100, 2)
+                    erreur = compta.verifier_ordre(comptes, o["profil"], operation, o["ticker"].strip(), quantite, montant + frais, enveloppe)
             if erreur:
                 o["statut"] = erreur
                 continue
@@ -593,7 +634,7 @@ def recuperer_historique(tickers: list[str]) -> dict[str, list[float]]:
             c = [float(x) for x in df[t]["Close"].dropna()]
         except KeyError:
             continue
-        if all(b <= SAUT_ABERRANT * a for a, b in zip(c, c[1:])):
+        if c and all(b <= SAUT_ABERRANT * a for a, b in zip(c, c[1:])):  # vide : Yahoo n'a rien donné, le titre n'est pas reçu
             res[t] = c
     return res
 
@@ -633,11 +674,13 @@ def recuperer_dividendes(tickers: set[str]) -> dict[str, dict[str, float]]:
         return {}
 
 
-def dividendes_nouveaux(par_ticker: dict, prix: list[dict], connus: list[dict], jour: date) -> list[dict]:
-    """Lignes à ajouter à data/dividendes.csv, en euros au change du soir ; ni doublon, ni détachement d'avant 2027."""
+def dividendes_nouveaux(par_ticker: dict, prix: list[dict], connus: list[dict], jour: date, divisions: list[dict] = ()) -> list[dict]:
+    """Lignes à ajouter à data/dividendes.csv, en euros au change du soir, par part de ce jour-là (Yahoo donne par part d'aujourd'hui) ;
+    ni doublon, ni détachement d'avant 2027."""
+    parts = lambda t, j: math.prod(compta._f(d["ratio"]) for d in divisions if d["ticker"] == t and j < d["date"])
     deja = {(d["date"], d["ticker"]) for d in connus}
     change = {p["ticker"]: compta._f(p["cours_eur"]) / b for p in prix if (b := compta._f(p["cours_brut"]))}
-    return sorted(({"date": j, "ticker": t, "montant_eur": round(m * change[t], 6)}
+    return sorted(({"date": j, "ticker": t, "montant_eur": round(m * change[t] * parts(t, j), 6)}
                    for t, d in par_ticker.items() if t in change for j, m in d.items()
                    if fiscalite.COUTS_REELS_DEPUIS <= j <= jour.isoformat() and (j, t) not in deja),
                   key=lambda x: (x["date"], x["ticker"]))
@@ -672,8 +715,8 @@ def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: d
         if manque := [t for t in strat["cibles"] if t not in prix]:
             cours.update(lire_cours(manque, etat.setdefault("devises", {})))
             prix = {t: i["cours_eur"] for t, i in cours.items()}
-        if any(t not in prix for t in strat["cibles"]):
-            continue  # réessayer au passage suivant
+        if any(t not in prix for t in [*strat["cibles"], *comptes[profil]["positions"]]):
+            continue  # réessayer au passage suivant : sinon le classement du mois serait perdu
         bloques = strategies.bloques_par_stops(
             executions, profil, strategies.debut_periode(jour, strat.get("mois_entre_classements", 1)))
         nouveaux += strategies.ordres_du_jour(profil, strat, comptes[profil], prix, jour,
@@ -832,6 +875,17 @@ def compter(ligne: dict, sortie: dict) -> None:
     ligne["modele"] = " ".join(dict.fromkeys([*ligne.get("modele", "").split(), *sortie.get("modelUsage", {})]))
 
 
+def appeler_et_compter(ligne: dict, appeler, *args, **options) -> dict:
+    """Un appel à claude ; raté, ce qu'il a coûté compte quand même dans le budget du jour."""
+    try:
+        sortie = appeler(*args, **options)
+    except reveil.EchecClaude as e:
+        compter(ligne, e.sortie)
+        raise
+    compter(ligne, sortie)
+    return sortie
+
+
 def lire_reponse(sortie: dict) -> dict:
     rep = sortie.get("structured_output") or json.loads(sortie.get("result") or "{}")
     if not rep:
@@ -854,8 +908,8 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
 
         def situation():
             ordres = lire_csv(ORDRES)
-            comptes = compta.calculer_comptes(cfg["profils"], lire_csv(VERSEMENTS), lire_csv(EXECUTIONS), jour,
-                                              cfg["part_pea_pct"], cfg["pea_depuis"], lire_csv(DIVIDENDES))
+            comptes = compta.calculer_comptes(cfg["profils"], lire_csv(VERSEMENTS), lire_journal(EXECUTIONS), jour,
+                                              cfg["part_pea_pct"], cfg["pea_depuis"], lire_journal(DIVIDENDES))
             return ordres, comptes[profil]
 
         ordres, compte = situation()
@@ -902,11 +956,10 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             reste = DELAI_REVEIL_S - (time.time() - debut)
             if reste < 30:
                 raise RuntimeError("plus assez de temps dans ce passage")
-            sortie = appeler(texte, list(TYPES), modele, schema_reponse=schema, effort=effort, delai_s=min(900, reste),
-                             budget_usd=max(0.01, cfg["reveils_budget_reveil_usd"] - ligne.get("cout_usd", 0)), **options)
+            sortie = appeler_et_compter(ligne, appeler, texte, list(TYPES), modele, schema_reponse=schema, effort=effort, delai_s=min(900, reste),
+                                        budget_usd=max(0.01, cfg["reveils_budget_reveil_usd"] - ligne.get("cout_usd", 0)), **options)
             if systeme != reveil.SYSTEME_CRITIQUE:
                 enquete.update(sortie.get("enquete", []))
-            compter(ligne, sortie)
             # après le coût : une réponse hors schéma (possible avec 5.6) compte quand même dans le budget du jour
             return lire_reponse(sortie)
 
@@ -970,8 +1023,8 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
         cours = {p["ticker"]: compta._f(p["cours_eur"]) for p in lire_csv(PRIX)}
         proposes = [o for o in lire_csv(ORDRES) if o["profil"] == profil and o["statut"] == "propose"]
         compte = compta.calculer_comptes([profil], lire_csv(VERSEMENTS), mixte.avec_passe_du_jumeau(
-            lire_csv(EXECUTIONS), [profil], cfg["mixte_depuis"]), maintenant.date(), cfg["part_pea_pct"], cfg["pea_depuis"],
-            lire_csv(DIVIDENDES))[profil]
+            lire_journal(EXECUTIONS), [profil], cfg["mixte_depuis"]), maintenant.date(), cfg["part_pea_pct"], cfg["pea_depuis"],
+            lire_journal(DIVIDENDES))[profil]
         mode = reveil.mode_effectif(cfg, depense_du_jour(maintenant.date()), maintenant)
         modele, effort, equipe = reveil.version(cfg, depense_du_jour(maintenant.date()), maintenant)
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil, "mode": mode, "decision": "avis",
@@ -986,10 +1039,10 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
                 for f in ACTUS.glob("*.md") if ACTUS.exists() else []:
                     textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
                 resume = next((r for r in lire_csv(COMPTES) if r["profil"] == profil), {})
-                sortie = appeler(mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant), [],
-                                 modele, systeme=mixte.SYSTEME_EQUIPE if equipe else mixte.SYSTEME, schema_reponse=mixte.SCHEMA, outils=RACINE,
-                                 effort=effort, budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900, **({"equipe": True} if equipe else {}))
-                compter(ligne, sortie)
+                sortie = appeler_et_compter(
+                    ligne, appeler, mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant), [],
+                    modele, systeme=mixte.SYSTEME_EQUIPE if equipe else mixte.SYSTEME, schema_reponse=mixte.SCHEMA, outils=RACINE,
+                    effort=effort, budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900, **({"equipe": True} if equipe else {}))
                 reponse = lire_reponse(sortie)
         except Exception as e:
             ligne.update(decision="erreur", explication=str(e)[:300])
@@ -1029,10 +1082,10 @@ def faire_conseil(cfg: dict, maintenant: datetime, sync: bool, appeler=reveil.ap
         reflexions = [json.loads(l) for l in REFLEXIONS.read_text(encoding="utf-8").splitlines() if l.strip()] if REFLEXIONS.exists() else []
         textes = {f"actus/{f.stem}": f.read_text(encoding="utf-8") for f in ACTUS.glob("*.md")} if ACTUS.exists() else {}
         textes |= {f"fiche/{p}": reveil.fiche(AGENTS, p) for p in {e["profil"] for e in achats}}
-        sortie = appeler(conseiller.construire_prompt(achats, cours, reflexions, notes, {e["ordre_id"]: e["raison"] for e in executions}, faibles, textes, jour),
-                         [], cfg["reveils_modele"], systeme=conseiller.SYSTEME, schema_reponse=conseiller.SCHEMA, effort=cfg["reveils_effort"],
-                         budget_usd=cfg["reveils_budget_reveil_usd"])
-        compter(ligne, sortie)
+        sortie = appeler_et_compter(
+            ligne, appeler, conseiller.construire_prompt(achats, cours, reflexions, notes, {e["ordre_id"]: e["raison"] for e in executions}, faibles, textes, jour),
+            [], cfg["reveils_modele"], systeme=conseiller.SYSTEME, schema_reponse=conseiller.SCHEMA, effort=cfg["reveils_effort"],
+            budget_usd=cfg["reveils_budget_reveil_usd"])
         reponse = lire_reponse(sortie)
         avis = conseiller.lignes(reponse, achats, cours, ligne["date_heure"], ligne["modele"])
         ajouter_csv(CONSEILS, conseiller.CHAMPS, avis)
@@ -1147,7 +1200,7 @@ def passage(cfg: dict, sync: bool) -> None:
 
     ordres = lire_csv(ORDRES)
     statuts_avant = [o.get("statut") for o in ordres]
-    historiques = lire_csv(EXECUTIONS)
+    historiques = lire_journal(EXECUTIONS)
     strats = lire_strategies()
     doubles = jumeaux(strats, cfg["profils"], jour, cfg.get("mesure_depuis", ""))
     mixtes = {p.removesuffix(SUFFIXE_JUMEAU) + mixte.SUFFIXE: s for p, s in doubles.items()
@@ -1158,10 +1211,13 @@ def passage(cfg: dict, sync: bool) -> None:
     if bilan and jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS:  # avant les comptes : le bilan du soir les contient
         connus = lire_csv(DIVIDENDES)
         ajouter_csv(DIVIDENDES, CHAMPS_DIVIDENDES, dividendes_nouveaux(
-            recuperer_dividendes({e["ticker"] for e in historiques}), lire_csv(PRIX), connus, jour))
-    passe = mixte.avec_passe_du_jumeau(historiques, list(mixtes), cfg["mixte_depuis"])
-    comptes = compta.calculer_comptes(cfg["profils"] + list(doubles) + list(mixtes), lire_csv(VERSEMENTS), passe, jour,
-                                     cfg["part_pea_pct"], cfg["pea_depuis"], lire_csv(DIVIDENDES))
+            recuperer_dividendes({e["ticker"] for e in historiques}), lire_csv(PRIX), connus, jour, lire_csv(DIVISIONS)))
+
+    def relire_comptes() -> tuple[list[dict], dict]:
+        passe = mixte.avec_passe_du_jumeau(historiques, list(mixtes), cfg["mixte_depuis"])
+        return passe, compta.calculer_comptes(cfg["profils"] + list(doubles) + list(mixtes), lire_csv(VERSEMENTS), passe, jour,
+                                              cfg["part_pea_pct"], cfg["pea_depuis"], lire_journal(DIVIDENDES))
+    passe, comptes = relire_comptes()
     detenus = {t for c in comptes.values() for q in (c, c["pea"]) for t in q["positions"]}
     cibles = {t for s in strats.values() for cle in ("cibles", "socle") if isinstance(s.get(cle), dict)
               for t in s[cle]}
@@ -1178,7 +1234,19 @@ def passage(cfg: dict, sync: bool) -> None:
         return
     devises = etat.setdefault("devises", {})
     cours = recuperer_cours(tickers, devises)
-    histo_prix = lire_csv(HISTO_PRIX)
+    if divisions := divisions_nouvelles(cours, lire_csv(DIVISIONS)):
+        ajouter_csv(DIVISIONS, CHAMPS_DIVISIONS, divisions)
+        for d in divisions:
+            print(f"[division] {d['ticker']} : {d['ratio']:g} pour 1")
+            for o in ordres:  # une fois pour toutes, dans le fichier : un ordre posé avant est en anciennes parts
+                if o["ticker"].strip() == d["ticker"] and o["statut"] in ("ouvert", "propose") and o["cree_le"] <= d["date"]:
+                    o["quantite"] = round(q * d["ratio"], 6) if (q := nombre(o["quantite"])) else ""
+                    o["seuil_eur"] = round(s / d["ratio"], 6) if (s := nombre(o["seuil_eur"])) else ""
+        ecrire_csv(ORDRES, CHAMPS_ORDRES, ordres)
+        historiques = lire_journal(EXECUTIONS)
+        passe, comptes = relire_comptes()
+    histo_prix = lire_journal(HISTO_PRIX)
+    ecarter_cours_divises(cours, histo_prix)
     completer_veilles(cours, histo_prix)
     completer_disparus(cours, detenus, histo_prix, etat.setdefault("sans_cours", {}), jour)
     relever_marche(set(cours), etat, maintenant, cfg)
@@ -1245,7 +1313,7 @@ def passage(cfg: dict, sync: bool) -> None:
         ])
         ajouter_csv(HISTO_COMPTES, ["date"] + CHAMPS_COMPTES, [{"date": jour.isoformat(), **r} for r in resume])
         impots = {k: v for c in comptes.values() for k, v in c.get("impots_ordres", {}).items()}
-        notes = compta.noter(historiques + executions, lire_csv(HISTO_PRIX), cfg["ticker_reference"], impots, lire_csv(DIVIDENDES))
+        notes = compta.noter(historiques + executions, lire_journal(HISTO_PRIX), cfg["ticker_reference"], impots, lire_journal(DIVIDENDES))
         ecrire_csv(NOTES, CHAMPS_NOTES, notes)
         BILAN.write_text(compta.bilan_markdown(jour, resume, notes), encoding="utf-8")
         if cfg["profil_candidats"]:
@@ -1260,9 +1328,9 @@ def passage(cfg: dict, sync: bool) -> None:
         print(f"[alerte] {a['message']}")
 
     fichiers, message = [], "bot : état"
-    if statuts_changes or alertes or bilan:
+    if statuts_changes or alertes or bilan or divisions:
         fichiers = [ORDRES, EXECUTIONS, ALERTES, PRIX, PRIX_MARCHE, COMPTES, POSITIONS, HISTO_PRIX, HISTO_COMPTES, NOTES, BILAN, ACTUS, CANDIDATS, MIXTE,
-                    DIVIDENDES]
+                    DIVIDENDES, DIVISIONS]
         message = f"bot : {len(executions)} ordre(s), {len(alertes)} alerte(s)" + (", bilan" if bilan else "")
     elif time.time() - etat.get("dernier_commit_prix", 0) >= cfg["minutes_entre_commits_prix"] * 60:
         fichiers, message = [PRIX, PRIX_MARCHE, COMPTES, POSITIONS], "bot : cours"

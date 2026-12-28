@@ -48,6 +48,10 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
    - `plafond_ligne_pct` (`{"2 Value": 15}`) : un achat d'agent qui ferait dépasser cette part du compte à une ligne est refusé
      (les deux poches et les achats en attente comptent ; les ETF des écuries sont exceptés).
    - un cours multiplié ou divisé par plus de 4 depuis la veille est écarté : ni ordre, ni alerte. La ligne garde son dernier cours connu.
+   - un titre dont Yahoo ne donne pas la devise n'a pas de cours : il attend, au lieu d'être compté en euros.
+   - une division d'actions est notée dans `data/divisions.csv` (`date, ticker, ratio`) : les exécutions, cours et dividendes d'avant sont
+     convertis à la lecture, sans toucher aux fichiers ; les ordres ouverts sont convertis une fois. Cours divisés sans annonce : le titre attend.
+   - si les ventes d'un algo rapportent moins que prévu, son dernier achat est réduit à ce qui reste, au lieu d'être refusé.
 7. Le soir (22h30) : relevé des cours, note de chaque décision contre la Référence à 1, 7, 30, 90, 180 et 365 jours,
    `data/bilan.md`, actualités Yahoo par ticker. Si `profil_candidats` est réglé, le bot cherche les petites valeurs
    américaines en forte hausse qu'un dépôt SEC récent explique (`data/candidats.json`) et réveille ce profil.

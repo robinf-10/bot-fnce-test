@@ -427,7 +427,7 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
                        and x["ticker"].strip() == t and not x["type"].startswith("ACHAT") and _env(x) == env)
             if not (isinstance(q, (int, float)) and q > 0):
                 motif = "quantité manquante"
-            elif q + deja + ventes.get((env, t), 0) > detenu + 1e-9:
+            elif q + deja + ventes.get((env, t), 0) > detenu + 1e-6:  # l'agent lit une quantité arrondie
                 motif = f"vente de {q} {t} au-delà de la position {env} ({detenu})"
             else:
                 ventes[(env, t)] = ventes.get((env, t), 0) + q
@@ -649,6 +649,15 @@ def options_outils(racine: Path, enquete: str = "", equipe: bool = False) -> lis
             "mcp__bourse__societe", "mcp__bourse__filtre", "mcp__bourse__actualites", "Agent"]
 
 
+class EchecClaude(RuntimeError):
+    """Un appel raté a pu coûter : `sortie` garde ce que claude en dit, pour le budget du jour.
+    shortcut: un appel coupé par le délai ne dit pas son coût, il reste non compté."""
+
+    def __init__(self, message: str, sortie: dict):
+        super().__init__(message)
+        self.sortie = sortie
+
+
 def appeler_claude(prompt: str, types: list[str], modele: str, systeme: str = SYSTEME,
                    schema_reponse: dict | None = None, outils: Path | None = None,
                    budget_usd: float | None = None, effort: str | None = None, delai_s: float | None = None,
@@ -678,6 +687,6 @@ def _lancer(prompt, types, modele, systeme, schema_reponse, outils: list[str], b
             s = json.loads(r.stdout)
             cause = f"{s.get('subtype', '')} {s.get('result') or ''}"
         except (ValueError, AttributeError):
-            cause = ""
-        raise RuntimeError(f"claude a échoué ({r.returncode}) : {(r.stderr.strip() or cause.strip())[:300]}")
+            s, cause = {}, ""
+        raise EchecClaude(f"claude a échoué ({r.returncode}) : {(r.stderr.strip() or cause.strip())[:300]}", s)
     return json.loads(r.stdout)

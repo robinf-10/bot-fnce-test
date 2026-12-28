@@ -16,6 +16,7 @@ les dividendes de data/dividendes.csv sont versés, et la taxe française sur le
 from __future__ import annotations
 
 from datetime import date, timedelta
+from math import prod
 
 import fiscalite
 
@@ -39,6 +40,27 @@ def poche(c: dict, enveloppe: str | None) -> dict:
     if (enveloppe or "CTO").strip().upper() == "PEA":
         return c.setdefault("pea", {"liquidite": 0.0, "positions": {}})
     return c
+
+
+def ajuster_divisions(lignes: list[dict], divisions: list[dict]) -> list[dict]:
+    """Les lignes d'avant une division d'actions, comptées en parts d'aujourd'hui, comme les cours de Yahoo : 2 parts à 500 € deviennent
+    20 parts à 50 €. À appliquer à la lecture : les fichiers gardent ce qui s'est passé. Une scission (ratio 1,07) compte comme
+    des parts en plus : sa valeur est réinvestie dans le titre."""
+    par: dict[str, list] = {}
+    for d in divisions:
+        par.setdefault(d["ticker"], []).append((d["date"], _f(d["ratio"])))
+    res = []
+    for l in lignes:
+        jour = (l.get("date_heure") or l["date"])[:10]
+        ratio = prod(x for j, x in par.get(l["ticker"], []) if jour < j)
+        if ratio != 1:
+            l = dict(l)
+            if "quantite" in l:
+                l["quantite"] = _f(l["quantite"]) * ratio
+            cle = "cours_eur" if "cours_eur" in l else "montant_eur"  # un dividende est un montant par part
+            l[cle] = _f(l[cle]) / ratio
+        res.append(l)
+    return res
 
 
 def calculer_comptes(profils: list[str], versements: list[dict], executions: list[dict],
