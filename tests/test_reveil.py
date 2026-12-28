@@ -127,6 +127,24 @@ class TestValider(unittest.TestCase):
         self.assertEqual(ok, [])
         self.assertIn("liquidité libre", refus[0])
 
+    def test_plafond_par_ligne(self):
+        """Compte de 1 000 € : 15 % par action, les deux poches et les achats en attente comptés ; un ETF n'est pas visé."""
+        c = {"liquidite": 610.0, "positions": {"AAPL": {"quantite": 0.5, "investi": 0}},
+             "pea": {"liquidite": 200.0, "positions": {"AAPL": {"quantite": 0.5, "investi": 0}}}}
+        def v(*montants, ticker="AAPL", ouverts=(), plafond=25):
+            rep = {"decision": "ordres", "ordres": [ordre_rep(ticker=ticker, montant_eur=m) for m in montants]}
+            return reveil.valider(rep, "2 Value", c, list(ouverts), {"AAPL": 190.0, "VTV": 200.0}, ["AAPL", "VTV"], TYPES,
+                                  date(2026, 12, 21), MAINTENANT, plafond_pct=plafond, hors_plafond={"VTV"})
+        ok, refus = v(100)
+        self.assertEqual(ok, [])
+        self.assertIn("plafond de 25 % du compte par ligne : encore 60.00 € possibles", refus[0])
+        self.assertEqual(v(60)[1], [])
+        self.assertEqual([len(x) for x in v(40, 40)], [1, 1])  # deux ordres sur le même titre s'additionnent
+        ouvert = {"profil": "2 Value", "statut": "ouvert", "type": "ACHAT_LIMITE", "ticker": "AAPL", "montant_eur": "50", "enveloppe": "PEA"}
+        self.assertEqual(v(40, ouverts=[ouvert])[0], [])
+        self.assertEqual(v(400, ticker="VTV")[1], [])
+        self.assertEqual(v(400, plafond=None)[1], [])
+
     def test_rien(self):
         self.assertEqual(reveil.valider({"decision": "rien", "ordres": [ordre_rep()]}, "2 Value", compte(), [], {},
                                         ["AAPL"], TYPES, date(2026, 12, 21), MAINTENANT), ([], []))
@@ -140,6 +158,7 @@ class TestModesEtRachat(unittest.TestCase):
         self.assertEqual([reveil.mode_effectif(un_jour, 5, datetime(2027, 1, j, 12)) for j in (4, 5)], ["complet", "econome"])
         self.assertEqual(reveil.mode_effectif(dict(cfg, reveils_mode="econome"), 0), "econome")
         self.assertEqual(reveil.mode_effectif(dict(cfg, reveils_actifs=False), 0), "arret")
+        self.assertEqual(reveil.mode_effectif(dict(cfg, arret_general=True), 0), "arret")
         cfg["reveils_econome_semaine"] = "08:00-19:00"
         lundi_midi, lundi_soir, samedi_midi = (datetime(2026, 12, 21, 12), datetime(2026, 12, 21, 20),
                                                datetime(2026, 12, 19, 12))
@@ -229,6 +248,17 @@ class TestReveilComplet(unittest.TestCase):
         self.assertIn("résultats le 27/01", bot.carnet("2 Value").read_text())
         bot.faire_reveil("2 Value", ["x"], cfg, False, faux_claude)
         self.assertIn("Ton carnet", vu["prompt"])  # relu au réveil suivant
+
+    def test_plafond_lu_dans_la_configuration(self):
+        def faux(prompt, types, modele, **kw):
+            if kw["systeme"] == reveil.SYSTEME_CRITIQUE:
+                return {"structured_output": {"objections": [], "non_verifie": ""}}
+            return {"structured_output": {"decision": "ordres", "ordres": [ordre_rep()]}, "enquete": ["AAPL"]}
+
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], plafond_ligne_pct={"2 Value": 15})
+        ligne = bot.faire_reveil("2 Value", ["Alerte : AAPL en baisse"], cfg, False, faux)  # 100 € sur 400 €
+        self.assertEqual(ligne["ordres_acceptes"], 0)
+        self.assertIn("plafond de 15 %", ligne["ordres_refuses"])
 
     def test_budget_depasse_degrade_puis_arrete(self):
         vu = {}

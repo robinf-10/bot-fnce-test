@@ -31,6 +31,7 @@ import fiscalite
 TICKER_OK = re.compile(r"^[A-Z0-9][A-Z0-9.\-=^]{0,19}$")
 MAX_ORDRES = 3
 FRAIS_PCT = 0.5
+TOLERANCE_PLAFOND = 0.005  # un demi-point du compte : les cours bougent entre la décision et le contrôle
 JOURS_SANS_RACHAT = 7  # calendaires (5 jours ouvrés) : pas de vente le matin et rachat le soir
 MODES = ("complet", "econome", "arret")
 DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'en septembre. Tous les comptes partent vides ; "
@@ -141,7 +142,7 @@ def mode_effectif(cfg: dict, depense_jour_usd: float, maintenant: datetime | Non
         if debut <= maintenant.strftime("%H:%M") < fin:
             mode = "econome"
     budget = budget_du_jour(cfg, maintenant)
-    if not cfg.get("reveils_actifs", True) or (budget and depense_jour_usd >= 2 * budget):
+    if cfg.get("arret_general") or not cfg.get("reveils_actifs", True) or (budget and depense_jour_usd >= 2 * budget):
         return "arret"
     if budget and depense_jour_usd >= budget and mode == "complet":
         return "econome"
@@ -372,12 +373,19 @@ def previsions(reponse: dict, acceptes: list[dict]) -> dict:
 
 def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours: dict[str, float],
             autorises: list[str], types: set[str], jour: date, maintenant: datetime,
-            vendus_recemment: set[str] = frozenset(), enquete: set[str] | None = None) -> tuple[list[dict], list[str]]:
-    """(ordres acceptés au format data/ordres.csv, motifs de refus). `enquete` : titres dont le dossier a été ouvert."""
+            vendus_recemment: set[str] = frozenset(), enquete: set[str] | None = None,
+            plafond_pct: float | None = None, hors_plafond: set[str] = frozenset()) -> tuple[list[dict], list[str]]:
+    """(ordres acceptés au format data/ordres.csv, motifs de refus). `enquete` : titres dont le dossier a été ouvert.
+    `plafond_pct` : part du compte (CTO + PEA) qu'un achat ne peut pas faire dépasser à une ligne, sauf `hors_plafond` (ETF)."""
     acceptes, refus = [], []
     libres = {env: compta.poche(compte, env)["liquidite"] - achats_reserves(profil, ordres, cours, env, jour)
               for env in ("CTO", "PEA")}
     ventes = {}
+    lignes: dict[str, float] = {}  # valeur de chaque titre, les deux poches réunies
+    for q in (compte, compta.poche(compte, "PEA")):
+        for t, p in q["positions"].items():
+            lignes[t] = lignes.get(t, 0) + p["quantite"] * (cours.get(t) or 0)
+    total = compte["liquidite"] + compta.poche(compte, "PEA")["liquidite"] + sum(lignes.values())
     if reponse.get("decision") != "ordres":
         return [], []
     for i, o in enumerate(reponse.get("ordres", [])[:MAX_ORDRES], 1):
@@ -405,8 +413,14 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
                 motif = "montant manquant"
             elif cout > libres[env] + 0.01:
                 motif = f"liquidité libre {env} insuffisante ({cout:.2f} € > {libres[env]:.2f} €)"
-            else:
+            elif plafond_pct and t not in hors_plafond:
+                en_cours = sum(achats_reserves(profil, [x for x in ordres if x["ticker"].strip() == t], cours, e, jour) for e in libres)
+                place = total * plafond_pct / 100 - lignes.get(t, 0) - en_cours
+                if _montant(o, cours) > place + total * TOLERANCE_PLAFOND:
+                    motif = f"plafond de {plafond_pct:g} % du compte par ligne : encore {max(0, place):.2f} € possibles"
+            if motif is None:
                 libres[env] -= cout
+                lignes[t] = lignes.get(t, 0) + _montant(o, cours)
         elif motif is None:
             detenu = compta.poche(compte, env)["positions"].get(t, {}).get("quantite", 0)
             deja = sum(_n(x["quantite"]) or 0 for x in ordres if x["profil"] == profil and x.get("statut") == "ouvert"

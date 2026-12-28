@@ -35,6 +35,13 @@ class TestCours(unittest.TestCase):
         self.assertEqual(r["CW8.PA"]["cours_eur"], 505.0)
         self.assertEqual(devises, {"AAPL": "USD", "CW8.PA": "EUR"})
 
+    def test_cours_aberrant_ecarte(self):
+        """Un prix multiplié ou divisé par plus de 4 depuis la veille ne sert ni d'ordre ni d'alerte ; une forte baisse réelle passe."""
+        closes = {"HAUT": [10.0, 1000.0], "BAS": [100.0, 1.0], "KRACH": [100.0, 30.0], "NEUF": [float("nan"), 50.0],
+                  "AAPL": [200.0, 210.0], "USDEUR=X": [0.9, 90.0]}
+        sys.modules["yfinance"] = faux_yfinance(closes, dict.fromkeys(closes, "EUR") | {"AAPL": "USD"})
+        r = bot.recuperer_cours(["HAUT", "BAS", "KRACH", "NEUF", "AAPL"], {})
+        self.assertEqual(sorted(r), ["KRACH", "NEUF"])  # AAPL : c'est le taux de change qui est faux
 
     def test_cloture_oubliee_par_yahoo(self):
         info = lambda devise="EUR", vue="2026-12-17": {"cours_eur": 6.317, "devise": devise, "cloture_veille_eur": 6.19,

@@ -168,6 +168,40 @@ class TestCircuit(unittest.TestCase):
         self.assertEqual(self.compte(M), self.compte(J))
         self.assertGreater(float(self.compte(J)["positions_eur"]), 800)
 
+    def test_arret_general(self):
+        """Interrupteur : ni ordre ni réveil, mais les comptes vivent ; à la reprise, les algos repartent."""
+        cfg = json.loads(bot.CONFIG.read_text())
+        bot.CONFIG.write_text(json.dumps(cfg | {"arret_general": True}))
+        self.quand = datetime(2027, 1, 4, 9, 40, tzinfo=PARIS)
+        bot.ecrire_csv(bot.ORDRES, bot.CHAMPS_ORDRES, [propose(profil="2 Value", statut="ouvert", expire_le="2027-01-08")])
+        self.jouer(date(2027, 1, 4), 1, lambda p: self.fail("aucun réveil"))
+        self.assertEqual(bot.lire_csv(bot.EXECUTIONS), [])
+        self.assertEqual([o["statut"] for o in bot.lire_csv(bot.ORDRES)], ["ouvert"])
+        self.assertEqual(self.compte("2 Value")["total_eur"], "900.0")
+        bot.CONFIG.write_text(json.dumps(cfg))
+        self.jouer(date(2027, 1, 5), 1, lambda p: [])
+        self.assertIn(J, {e["profil"] for e in bot.lire_csv(bot.EXECUTIONS)})
+        self.assertIn("2 Value", {e["profil"] for e in bot.lire_csv(bot.EXECUTIONS)})
+
+    def test_arret_general_pousse_sur_github(self):
+        """L'interrupteur reçu par le git pull du passage vaut tout de suite, pas au passage d'après."""
+        cfg = bot.lire_config()
+        self.quand = datetime(2027, 1, 4, 9, 40, tzinfo=PARIS)
+        tirer = lambda: bot.CONFIG.write_text(json.dumps(json.loads(bot.CONFIG.read_text()) | {"arret_general": True}))
+        with mock.patch.object(bot, "git_pull", tirer), mock.patch.object(bot, "git_push"):
+            bot.passage(cfg, True)
+        self.assertEqual(bot.lire_csv(bot.ORDRES), [])
+
+    def test_ligne_sans_cours_garde_sa_valeur(self):
+        self.jouer(date(2027, 1, 4), 1, lambda p: [])
+        avant, normal = self.compte(J), bot.recuperer_cours
+        self.assertGreater(float(avant["positions_eur"]), 0)
+        with mock.patch.object(bot, "recuperer_cours", lambda t, d: {k: v for k, v in normal(t, d).items() if k != "KO"}):
+            for minute in (45, 55):  # au second passage, le dernier cours de KO doit encore être connu
+                self.quand = self.quand.replace(minute=minute)
+                bot.passage(bot.lire_config(), False)
+        self.assertEqual(self.compte(J), avant)
+
     def test_agent_muet_les_ordres_passent(self):
         self.jouer(date(2027, 1, 4), 2, lambda p: [])
         self.assertEqual({a["avis"] for a in bot.lire_csv(bot.MIXTE)}, {"sans_avis"})

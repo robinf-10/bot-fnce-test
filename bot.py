@@ -112,6 +112,8 @@ CONFIG_DEFAUT = {
     "heure_bilan": "22:30",
     "heure_strategies": "09:30",
     "min_ordre_eur": 10,
+    "arret_general": False,  # true : plus aucun ordre (algos, agents, mixtes) ni réveil, dès le passage suivant
+    "plafond_ligne_pct": {},  # {profil: % du compte au plus sur une action}, contrôlé à chaque achat d'un agent ; ETF exceptés
     "reveils_actifs": True,
     "reveils_max_par_profil": 2,
     "reveils_max_par_jour": 12,
@@ -309,7 +311,12 @@ def recuperer_cours(tickers: list[str], devises: dict[str, str]) -> dict[str, di
         if serie.empty:
             return None
         veille, jour_veille = (float(serie.iloc[-2]), str(serie.index[-2])[:10]) if len(serie) > 1 else (None, "")
-        return float(serie.iloc[-1]), veille, str(serie.index[-1])[:10], jour_veille
+        dernier = float(serie.iloc[-1])
+        # shortcut: une erreur plus petite que ×4 ou ÷4 passe, et une vraie chute de plus de 75 % attend un jour ; à resserrer si ça arrive
+        if veille and not veille / SAUT_ABERRANT <= dernier <= veille * SAUT_ABERRANT:
+            print(f"[cours] {t} : cours aberrant écarté ({veille:g} → {dernier:g})", file=sys.stderr)
+            return None
+        return dernier, veille, str(serie.index[-1])[:10], jour_veille
 
     taux = {"EUR": 1.0}
     for d, paire in paires.items():
@@ -772,6 +779,17 @@ def univers_du_profil(profil: str, cfg: dict) -> list[str]:
         return sorted(en_plus)
 
 
+def etf_connus() -> set[str]:
+    """Les titres des écuries absents de toutes les listes d'actions : le plafond par ligne ne les vise pas. Un titre inconnu est plafonné."""
+    import outils_mcp
+
+    try:
+        ecuries = json.loads((DONNEES / "ecuries.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return set(outils_mcp._tickers_json(ecuries)) - {t for l in liste_large(agent=True).values() for t in l}
+
+
 def lire_candidats() -> list[dict]:
     try:
         return json.loads(CANDIDATS.read_text(encoding="utf-8"))
@@ -852,6 +870,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
         textes["part_pea"] = compta.part_pea(cfg["part_pea_pct"], profil)
 
+        plafond = {"plafond_pct": cfg["plafond_ligne_pct"].get(profil), "hors_plafond": etf_connus()}
         large = liste_large(jour, agent=True).get(profil, [])
         textes["agent_seul"] = profil not in liste_large(jour)
 
@@ -898,7 +917,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             if reponse.get("decision") == "ordres" and reponse.get("ordres"):
                 vendus = reveil.ventes_recentes(lire_csv(EXECUTIONS), profil, jour)
                 refus = reveil.valider(reponse, profil, compte, ordres, cours, autorises, set(TYPES), jour, maintenant,
-                                       vendus, enquete)[1]
+                                       vendus, enquete, **plafond)[1]
                 proposes = sorted({str(o.get("ticker", "")).strip() for o in reponse["ordres"]} & set(autorises))
                 reponse, trace, en_plus = reveil.relire(dossier(proposes)[0], reponse, refus, list(TYPES), cours, demander, jour)
                 ligne["relecture"] = json.dumps(trace, ensure_ascii=False)
@@ -914,7 +933,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 ordres, compte = situation()  # relire : le bot a pu exécuter des ordres pendant l'appel
                 vendus = reveil.ventes_recentes(lire_csv(EXECUTIONS), profil, jour)
                 acceptes, refus = reveil.valider(reponse, profil, compte, ordres, cours, autorises,
-                                                 set(TYPES), jour, maintenant, vendus, enquete)
+                                                 set(TYPES), jour, maintenant, vendus, enquete, **plafond)
                 note = shorten(str(reponse.get("carnet", "")), 400, placeholder=" …")
                 if note:
                     CARNETS.mkdir(exist_ok=True)
@@ -1119,6 +1138,7 @@ def passage(cfg: dict, sync: bool) -> None:
     maintenant = datetime.now().astimezone()
     if sync:
         git_pull()
+        cfg = lire_config()  # un arrêt général poussé sur GitHub vaut dès ce passage
     etat = lire_etat()  # après le pull : l'état versionné est celui du dernier passage, où qu'il ait tourné
     etat_avant = json.dumps(etat, sort_keys=True)
     jour = maintenant.date()
@@ -1163,21 +1183,25 @@ def passage(cfg: dict, sync: bool) -> None:
     completer_disparus(cours, detenus, histo_prix, etat.setdefault("sans_cours", {}), jour)
     relever_marche(set(cours), etat, maintenant, cfg)
 
-    prix_actuels = {t: i["cours_eur"] for t, i in cours.items()}
-    for profil, strat in strats.items():  # à chaque passage : un stop n'attend pas
-        if "stops" in strat and profil in comptes and not strategies.valider(strat):
-            ordres += strategies.ordres_stops(profil, strat["stops"], comptes[profil], passe, ordres,
-                                              prix_actuels, jour)
-    # Paris fermé (férié) : les ordres du jour expireraient sans être passés, les règles attendent le lendemain
-    paris_cote = cours.get(cfg["ticker_reference"], {}).get("jour") == jour.isoformat()
-    if paris_cote and jour.weekday() < 5 and maintenant.strftime("%H:%M") >= cfg["heure_strategies"]:
-        ordres += mixte.proposer(ordres_des_bots(strats, comptes, cours, jour, cfg, etat, executions=passe), ordres, jour)
-    etat["mixte_en_attente"], en_retard = mixte.en_attente(ordres, etat.get("mixte_en_attente", {}), maintenant)
-    avis = []
-    for profil in en_retard:
-        avis += mixte.appliquer(None, profil, ordres, prix_actuels, maintenant)[0]
-    fermes = {t for t, i in cours.items() if not bourse_ouverte(t, i["jour"], maintenant)}
-    executions = traiter_ordres(ordres, cours, cfg["frais_pct"], maintenant, comptes, fermes)
+    executions, avis = [], []
+    if cfg["arret_general"]:  # les cours, les comptes et le bilan continuent ; les ordres ouverts attendent la reprise
+        print("[arrêt] arrêt général : aucun ordre posé ni exécuté")
+        etat.setdefault("mixte_en_attente", {})
+    else:
+        prix_actuels = {t: i["cours_eur"] for t, i in cours.items()}
+        for profil, strat in strats.items():  # à chaque passage : un stop n'attend pas
+            if "stops" in strat and profil in comptes and not strategies.valider(strat):
+                ordres += strategies.ordres_stops(profil, strat["stops"], comptes[profil], passe, ordres,
+                                                  prix_actuels, jour)
+        # Paris fermé (férié) : les ordres du jour expireraient sans être passés, les règles attendent le lendemain
+        paris_cote = cours.get(cfg["ticker_reference"], {}).get("jour") == jour.isoformat()
+        if paris_cote and jour.weekday() < 5 and maintenant.strftime("%H:%M") >= cfg["heure_strategies"]:
+            ordres += mixte.proposer(ordres_des_bots(strats, comptes, cours, jour, cfg, etat, executions=passe), ordres, jour)
+        etat["mixte_en_attente"], en_retard = mixte.en_attente(ordres, etat.get("mixte_en_attente", {}), maintenant)
+        for profil in en_retard:
+            avis += mixte.appliquer(None, profil, ordres, prix_actuels, maintenant)[0]
+        fermes = {t for t, i in cours.items() if not bourse_ouverte(t, i["jour"], maintenant)}
+        executions = traiter_ordres(ordres, cours, cfg["frais_pct"], maintenant, comptes, fermes)
     deja = set(etat.get("alertes_envoyees", []))
     alertes = detecter_alertes(cours, cfg["seuil_alerte_pct"], deja, maintenant)
     etat["alertes_envoyees"] = sorted(c for c in deja if c[:10] >= (jour - timedelta(days=7)).isoformat())
@@ -1203,13 +1227,14 @@ def passage(cfg: dict, sync: bool) -> None:
     ajouter_csv(EXECUTIONS, CHAMPS_EXECUTIONS, executions)
     ajouter_csv(ALERTES, CHAMPS_ALERTES, alertes)
     ajouter_csv(MIXTE, mixte.CHAMPS, avis)
-    # un ticker sans cours ce passage garde son dernier cours connu
-    derniers = {p["ticker"]: compta._f(p["cours_eur"]) for p in lire_csv(PRIX)}
+    # un ticker sans cours ce passage garde son dernier cours connu ; détenu, il reste dans le fichier, sinon il vaudrait 0 au suivant
+    anciens = lire_csv(PRIX)
+    derniers = {p["ticker"]: compta._f(p["cours_eur"]) for p in anciens}
     derniers.update({t: i["cours_eur"] for t, i in cours.items()})
     ecrire_csv(PRIX, CHAMPS_PRIX, [
         {"ticker": t, **info, "maj": maintenant.isoformat(timespec="seconds")}
         for t, info in sorted(cours.items())
-    ])
+    ] + [p for p in anciens if p["ticker"] in detenus and p["ticker"] not in cours])
     resume, positions = compta.lignes_comptes(comptes, derniers)
     ecrire_csv(COMPTES, CHAMPS_COMPTES, resume)
     ecrire_csv(POSITIONS, CHAMPS_POSITIONS, positions)

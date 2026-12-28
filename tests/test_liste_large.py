@@ -49,6 +49,9 @@ class TestListeLarge(unittest.TestCase):
         with mock.patch.dict(os.environ, {"BOT_PROFIL": "2 Value"}):
             self.assertEqual(outils_mcp.titres_du_profil(), LARGE)
 
+    def test_etf_reconnus(self):
+        self.assertEqual(bot.etf_connus(), {"ETF"})
+
     def test_petites_societes_pour_l_agent_seul(self):
         (self.tmp / "univers_direct.json").write_text(json.dumps({"depuis": "2027-01-04", "titres": {"2 Value": LARGE},
                                                                   "agent_seul": {"6 Small": ["P1", "P2"]}}))
