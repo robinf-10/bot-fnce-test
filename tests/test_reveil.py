@@ -305,6 +305,7 @@ class TestReveilComplet(unittest.TestCase):
         ligne = bot.faire_reveil("2 Value", ["Alerte : AAPL en baisse de 6 % aujourd'hui"], cfg, False, faux_claude)
         self.assertIn("Exemple de doctrine", vu["prompt"])  # la fiche Value est dans le prompt
         self.assertIn("liquidité libre CTO : 400.00 €", vu["prompt"])
+        self.assertIn("encore 1000.00 € à changer sans frais ce mois-ci", vu["prompt"])
         self.assertEqual(ligne["ordres_acceptes"], 1)
         self.assertIn("NVDA", ligne["ordres_refuses"])
         ordres = bot.lire_csv(self.tmp / "data" / "ordres.csv")

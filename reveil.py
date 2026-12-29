@@ -273,6 +273,8 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
     reserve = achats_reserves(profil, ordres, cours, jour=jour)
     pea = compte.get("pea") or {"liquidite": 0.0, "positions": {}}
     reserve_pea = achats_reserves(profil, ordres, cours, "PEA", jour)
+    mois, change = compte.get("change_mois", ("", 0.0))
+    reste = max(0.0, fiscalite.CHANGE_LIBRE_EUR - (change if mois == f"{jour:%Y-%m}" else 0.0))
     l = [textes.get("fiche", ""), textes.get("regles", ""), ""]
     if textes.get("carnet"):
         l += ["## Ton carnet (notes que tu as laissées aux réveils précédents)", "", textes["carnet"], ""]
@@ -282,6 +284,7 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
          f"**liquidité libre CTO : {compte['liquidite'] - reserve:.2f} €** ; impôt sur les plus-values dû : "
          f"{compte.get('impots', 0):.2f} €, dont {compte.get('impots_payes', 0):.2f} € déjà payés (le reste sortira "
          f"de la liquidité CTO le 15/09 de l'année qui suit la vente : garde-le de côté)",
+         f"- Change : {compte.get('dollars', 0):.2f} € de cette liquidité CTO sont gardés en dollars ; encore {reste:.2f} € à changer sans frais ce mois-ci",
          f"- PEA : liquidité {pea['liquidite']:.2f} € ; achats déjà réservés : {reserve_pea:.2f} € ; "
          f"**liquidité libre PEA : {pea['liquidite'] - reserve_pea:.2f} €** ; "
          f"{textes.get('part_pea', 0):g} % de chaque versement mensuel arrive ici (part fixée en séance)",
@@ -335,7 +338,8 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           f"0,4 % pour 500 €) ; en PEA, pareil mais au plus {fiscalite.TARIF.pea_max_pct:g} % de l'ordre. "
           f"Une cryptomonnaie coûte {f'{fiscalite.TARIF.crypto_pct:g}'.replace('.', ',')} % (au moins 1,99 à 2,99 € sous 200 €). Change : {fiscalite.TARIF.change_pct:g} % sur ce qui dépasse "
           f"{fiscalite.CHANGE_LIBRE_EUR:g} € changés dans le mois, crypto comprise ; les dollars d'une vente à New York restent en dollars "
-          "et paient sans change l'achat suivant à New York, pas un achat en Europe. "
+          "et paient sans change l'achat suivant à New York, pas un achat en Europe. La limite porte sur le total du mois, pas sur chaque ordre : "
+          "la dépasser seulement si l'achat ne peut pas attendre le mois suivant. "
           "Une vente avec plus-value "
           "en compte-titres coûte 31,4 % d'impôt sur le gain, prélevé le 15/09 de l'année suivante (en PEA, rien avant la sortie). "
           "N'agis que si le gain attendu dépasse nettement ces coûts : pas de petits allers-retours.",
