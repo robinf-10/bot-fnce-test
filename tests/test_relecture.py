@@ -197,7 +197,7 @@ class Test4Liquidite(unittest.TestCase):
 
 class Test5Classement(unittest.TestCase):
     def test_un_titre_detenu_sans_cours_fait_attendre(self):
-        cfg = {"frais_pct": .5, "min_ordre_eur": 10, "ticker_reference": "REF"}
+        cfg = {"min_ordre_eur": 10, "ticker_reference": "REF"}
         strats, etat = {"P": {"cibles": {"B": 1.0}, "rythme": "immediat", "ecart_max": .1}}, {}
         jouer = lambda cours: bot.ordres_des_bots(strats, {"P": compte(0.0, {"A": 5.0})}, cours, LUNDI.date(), cfg, etat)
         self.assertEqual((jouer({"B": {"cours_eur": 100.0}}), etat["strategies_faites"]), ([], {"2027-02-01": []}))

@@ -18,7 +18,7 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
    - `cibles` : poids fixes, achats `immediat` ou `hebdo`, `plafonds`, rééquilibrage au-delà de `ecart_max` ;
    - `univers` + `garder` : chaque mois, les N meilleurs sur 6 et 12 mois à poids égal ;
    - `stops` (à chaque passage) : vente à −`perte_pct`, vente de `part_gain` à +`gain_pct`.
-4. Exécution des ordres de `data/ordres.csv` (frais de 0,5 %). Un achat sans liquidité ou une vente
+4. Exécution des ordres de `data/ordres.csv` (frais : 1 € par ordre en compte-titres, au plus 0,5 % en PEA). Un achat sans liquidité ou une vente
    sans position est refusé.
 5. Alertes sur les mouvements de plus de 5 % dans la journée.
 6. **Réveil sur exception** : quand un ordre ou une alerte concerne un profil piloté par un agent,

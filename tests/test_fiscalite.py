@@ -63,5 +63,23 @@ class TestFiscalite(unittest.TestCase):
         self.assertFalse(fiscalite.eligible_pea("QQQ"))
 
 
+class TestTarif(unittest.TestCase):
+    T = fiscalite.TARIF
+
+    def test_un_euro_en_compte_titres_un_demi_pourcent_au_plus_en_pea(self):
+        self.assertEqual([fiscalite.cout_ordre(m, self.T) for m in (100, 5000, 0.4)], [1, 1, 0.4])  # jamais plus que l'ordre
+        self.assertEqual([fiscalite.cout_ordre(m, self.T, "PEA") for m in (50, 200, 5000)], [0.25, 1, 1])
+        self.assertAlmostEqual(fiscalite.cout_ordre(100, self.T, taxe=0.4), 1.4)
+        self.assertEqual(fiscalite.cout_ordre(100, 0.5), 0.5)  # un nombre : tout en %, comme les essais déjà publiés
+
+    def test_l_achat_possible_depense_tout_le_budget(self):
+        for tarif in (self.T, self.T._replace(en_plus_pct=0.1), 0.5):
+            for env in ("CTO", "PEA"):
+                for budget in (50, 201, 1000):
+                    m = fiscalite.achat_possible(budget, tarif, env, 0.4)
+                    self.assertAlmostEqual(m + fiscalite.cout_ordre(m, tarif, env, 0.4), budget)
+        self.assertEqual(fiscalite.achat_possible(0.5, self.T), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

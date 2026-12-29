@@ -64,7 +64,7 @@ class TestStrategies(unittest.TestCase):
         strats = {"1 Passif": {"cibles": {"MONDE": 1.0}, "rythme": "immediat"}}
         comptes, etat = {"1 Passif": compte(400)}, {}
         cours = {"MONDE": {"cours_eur": 5.0}}
-        cfg = {"frais_pct": 0.5, "min_ordre_eur": 10}
+        cfg = {"min_ordre_eur": 10}
         self.assertEqual(len(bot.ordres_des_bots(strats, comptes, cours, MARDI, cfg, etat)), 1)
         self.assertEqual(bot.ordres_des_bots(strats, comptes, cours, MARDI, cfg, etat), [])
 
@@ -278,6 +278,44 @@ class TestStops(unittest.TestCase):
         posee = [{"profil": "6 Small caps news", "ticker": "ABC", "statut": "ouvert", "type": "STOP_LOSS"}]
         self.assertEqual(strategies.ordres_stops("6 Small caps news", self.STOPS, compte(0, ABC=10),
                                                  [exe("Achat", 10, 100)], posee, {"ABC": 5}, MARDI), [])
+
+
+class TestFraisFixes(unittest.TestCase):
+    T = strategies.fiscalite.TARIF
+    S = {"cibles": {t: 1 / 7 for t in "ABCDEFG"}, "rythme": "immediat"}
+    PRIX = dict.fromkeys("ABCDEFG", 1.0)
+
+    def montants(self, c, **k):
+        return {o["ticker"]: o["montant_eur"] for o in strategies.ordres_du_jour("2 Value", self.S, c, self.PRIX, MARDI, self.T, 100, **k)}
+
+    def test_un_petit_versement_va_aux_lignes_les_plus_en_retard(self):
+        # 375 € pour 7 lignes : 53 € chacune, donc rien ; regroupés, ils font 3 ordres
+        m = self.montants(compte(375, A=300, B=300, C=300, D=300, E=100, F=80, G=60))
+        self.assertEqual(set(m), set("EFG"))
+        self.assertTrue(all(x >= 100 for x in m.values()))
+        self.assertLessEqual(sum(m.values()) + 3, 375)
+        self.assertGreater(sum(m.values()) + 3, 374.9)
+
+    def test_sous_le_minimum_on_attend(self):
+        lignes = dict.fromkeys("ABCDEFG", 100)
+        self.assertEqual(self.montants(compte(100, **lignes)), {})  # 99 € une fois l'euro payé
+        self.assertEqual(list(self.montants(compte(101.5, **lignes)).values()), [100.5])
+
+    def test_le_premier_achat_ouvre_toutes_les_lignes(self):
+        # 96 € par ligne : une ligne écartée serait oubliée jusqu'au prochain classement, et sa part dormirait
+        m = self.montants(compte(675))
+        self.assertEqual(len(m), 7)
+        self.assertGreater(sum(m.values()) + 7, 674.9)
+
+    def test_l_argent_d_un_stop_reste_liquide_et_le_plafond_tient(self):
+        self.assertLess(sum(self.montants(compte(700), bloques={"A", "B"}).values()), 500)
+        s = {"cibles": {"A": 0.3, "B": 0.7}, "plafonds": {"A": 0.4}, "rythme": "immediat"}
+        o = strategies.ordres_du_jour("10 Alternatif", s, compte(210, A=60, B=330), self.PRIX, MARDI, self.T, 100)
+        self.assertEqual([(x["ticker"], x["montant_eur"]) for x in o], [("A", 179.0)])  # 40 % de 600 €, pas plus
+
+    def test_en_pea_un_petit_ordre_paie_un_demi_pourcent(self):
+        o = strategies.ordres_du_jour("1 Passif", {"cibles": {"A": 1}, "rythme": "immediat"}, compte(50), self.PRIX, MARDI, self.T, 10, enveloppe="PEA")
+        self.assertEqual(o[0]["montant_eur"], 49.75)
 
 
 if __name__ == "__main__":

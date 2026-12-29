@@ -145,8 +145,8 @@ def bloques_par_stops(executions: list[dict], profil: str, depuis: date) -> set[
 
 
 def ordres_du_jour(profil: str, strat: dict, compte: dict, cours: dict[str, float], jour: date,
-                   frais_pct: float, min_ordre: float, reequilibrer: bool = False,
-                   bloques: set[str] = frozenset()) -> list[dict]:
+                   tarif, min_ordre: float, reequilibrer: bool = False,
+                   bloques: set[str] = frozenset(), enveloppe: str = "CTO") -> list[dict]:
     """Ordres que la doctrine impose aujourd'hui (vide si rien à faire). `bloques` : tickers à ne pas racheter.
 
     reequilibrer=True force un retour aux cibles (classement mensuel du momentum) ; sinon le
@@ -167,7 +167,7 @@ def ordres_du_jour(profil: str, strat: dict, compte: dict, cours: dict[str, floa
         n += 1
         ordres.append(_ordre(profil, jour, f"auto{n}", "VENTE_MARCHE", t, raison, quantite=valeur / cours[t]))
         apres[t] -= valeur
-        produit += valeur * (1 - frais_pct / 100)
+        produit += valeur - fiscalite.cout_ordre(valeur, tarif, enveloppe)
 
     # 1. une ligne au-dessus de son plafond revient à sa cible
     for t, plafond in plafonds.items():
@@ -193,17 +193,24 @@ def ordres_du_jour(profil: str, strat: dict, compte: dict, cours: dict[str, floa
         return ordres
     eligibles = {t: w for t, w in cibles.items() if apres.get(t, 0) / total < plafonds.get(t, 1) and t not in bloques}
     manques = {t: max(0.0, w * total - apres.get(t, 0)) for t, w in eligibles.items()}
-    poids = manques if sum(manques.values()) > 0 else eligibles
-    somme = sum(poids.values())
-    if not somme:
-        return ordres
-    for t, m in poids.items():
-        montant = int(min(budget * m / somme, manques[t] or budget)
-                      / (1 + fiscalite.cout_achat_pct(t, jour, frais_pct) / 100) * 100) / 100
-        if montant >= min_ordre:
-            n += 1
-            ordres.append(_ordre(profil, jour, f"auto{n}", "ACHAT_MARCHE", t,
-                                 f"vers la cible de {cibles[t]:.0%}", montant=montant))
+    poids = {t: m for t, m in (manques if sum(manques.values()) > 0 else eligibles).items() if m > 0}
+    budget = min(budget, sum(manques.values()) or budget)  # le reste doit rester liquide (stop, frein du mixte, part gardée)
+
+    def achat(t: str, part: float) -> float:
+        return int(fiscalite.achat_possible(part, tarif, enveloppe, fiscalite.taxe_pct(t, jour)) * 100) / 100
+
+    def montant(t: str) -> float:
+        return achat(t, min(budget * poids[t] / sum(poids.values()), plafonds.get(t, 1) * total - apres.get(t, 0)))
+
+    def mini(t: str) -> float:  # ouvrir une ligne à sa cible reste permis : écartée, elle serait oubliée jusqu'au prochain classement
+        return min_ordre if t in valeurs else min(min_ordre, achat(t, cibles[t] * total) - 0.02)
+
+    # frais fixes : quelques ordres d'au moins `min_ordre` sur les lignes les plus en retard, plutôt que de l'argent qui dort
+    while petits := [t for t in poids if montant(t) < mini(t)]:
+        del poids[min(petits, key=poids.get)]
+    for t in poids:
+        n += 1
+        ordres.append(_ordre(profil, jour, f"auto{n}", "ACHAT_MARCHE", t, f"vers la cible de {cibles[t]:.0%}", montant=montant(t)))
     return ordres
 
 

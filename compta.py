@@ -266,7 +266,7 @@ def noter(executions: list[dict], historique: list[dict], reference: str,
             p += sum(_f(d["montant_eur"]) for d in dividendes if d["ticker"] == e["ticker"] and d0.isoformat() < d["date"] <= fin)
             ecart = (p / p0 - 1) - (r / r0 - 1)
             if e["operation"] == "Achat":
-                ligne[f"note_{h}j"] = round(100 * ecart - fiscalite.cout_achat_pct(e["ticker"], d0, 0), 2)
+                ligne[f"note_{h}j"] = round(100 * ecart - fiscalite.taxe_pct(e["ticker"], d0), 2)
             else:
                 m = _f(e["montant_eur"])
                 cout = (_f(e.get("frais_eur") or 0) + (impots or {}).get(e["ordre_id"], 0.0)) / m if m else 0.0

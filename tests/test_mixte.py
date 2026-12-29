@@ -247,7 +247,7 @@ class TestArgentReserve(unittest.TestCase):
         histo = lambda ts: {t: [100 + i * (5 - "ABCDE".index(t)) * .1 for i in range(270)] for t in ts}
         cours = lambda ts, devises: {t: {"cours_eur": 100.0} for t in ts}
         with mock.patch("sys.stdout"):
-            return bot.ordres_des_bots({M: self.STRAT}, {M: compte}, cours("ABC", {}), jour, {"frais_pct": 0.5, "min_ordre_eur": 10},
+            return bot.ordres_des_bots({M: self.STRAT}, {M: compte}, cours("ABC", {}), jour, {"min_ordre_eur": 10},
                                        {}, historique=histo, lire_cours=cours, ordres=ordres)
 
     def test_l_argent_attend_puis_l_ordre_revient(self):

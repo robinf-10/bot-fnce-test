@@ -18,6 +18,7 @@ from __future__ import annotations
 import bisect
 import json
 from datetime import date
+from typing import NamedTuple
 
 # Taux 2026 (LFSS 2026, art. 12 : CSG de 9,2 à 10,6 % sur les revenus du capital). Vérifié le 18/12/2026 sur
 # https://www.hagnere-patrimoine.fr/guides-patrimoine/comment-payer-moins-impots/lfss-2026-article-12-prelevements-sociaux
@@ -50,9 +51,41 @@ TAXES = {f"{t}.PA" for t in (
     "SAF SAN SGO SOI SU SW TEP TTE URW VIE VIV VK").split()}
 
 
-def cout_achat_pct(ticker: str, jour, frais_pct: float) -> float:
-    """Ce qu'un achat coûte en plus de son montant, en % : les frais, et la taxe si le titre y est soumis."""
-    return frais_pct + (TAXE_ACHAT_PCT if ticker in TAXES and str(jour)[:10] >= COUTS_REELS_DEPUIS else 0)
+def taxe_pct(ticker: str, jour) -> float:
+    """La taxe d'un achat, en % de son montant."""
+    return TAXE_ACHAT_PCT if ticker in TAXES and str(jour)[:10] >= COUTS_REELS_DEPUIS else 0.0
+
+
+class Tarif(NamedTuple):
+    """Ce que prend le courtier à chaque ordre, achat ou vente : `fixe_eur` en compte-titres ; en PEA, la même somme mais au plus
+    `pea_max_pct` % de l'ordre. `en_plus_pct` : % ajouté partout (glissement de prix du labo)."""
+    fixe_eur: float
+    pea_max_pct: float
+    en_plus_pct: float = 0.0
+
+
+# 1 € par ordre en compte-titres (Revolut) : https://help.revolut.com/fr-FR/help/wealth/stocks/trading-stocks/trading-fees/
+# PEA : 0,5 % au plus pour un ordre en ligne (décret 2020-95). Vérifiés le 29/12/2026, https://www.amf-france.org/fr/actualites-publications/
+# actualites/plafonnement-des-frais-pour-le-pea-que-faut-il-retenir
+# shortcut: le change (1 % au-delà de 1 000 € par mois chez Revolut) n'est pas compté, à ajouter si les versements le dépassent.
+TARIF = Tarif(1.0, 0.5)
+
+
+def _tarif(t) -> Tarif:
+    return t if isinstance(t, Tarif) else Tarif(0.0, 0.0, t)  # un nombre : tout en %, le modèle d'avant le 29/12/2026
+
+
+def cout_ordre(montant: float, tarif, enveloppe: str = "CTO", taxe: float = 0.0) -> float:
+    """En euros, ce qu'un ordre coûte en plus de son montant (`taxe` en %, pour un achat). Le fixe ne dépasse jamais l'ordre."""
+    t = _tarif(tarif)
+    return min(t.fixe_eur, montant * (t.pea_max_pct / 100 if enveloppe == "PEA" else 1)) + montant * (t.en_plus_pct + taxe) / 100
+
+
+def achat_possible(budget: float, tarif, enveloppe: str = "CTO", taxe: float = 0.0) -> float:
+    """Le plus gros achat qui tient dans `budget`, coût compris (l'inverse de cout_ordre)."""
+    t = _tarif(tarif)
+    pct = 1 + (t.en_plus_pct + taxe) / 100
+    return max(0.0, (budget - t.fixe_eur) / pct, budget / (pct + t.pea_max_pct / 100) if enveloppe == "PEA" else 0.0)
 
 
 def _f(x) -> float:
@@ -93,17 +126,7 @@ def net_apres_impots(sim: dict, cours, rendements, enveloppe: str, taux: dict = 
         return max(0.0, 1 - parti * indice[i] / valeurs[i]) if valeurs[i] > 0 else 0.0
 
     if enveloppe == "cto":
-        # dividendes : estimés au jour le jour (valeur de la ligne × rendement glissant / 252)
-        div_par_an: dict[int, float] = {}
-        if rendements is not None:
-            positions = _positions_par_jour(sim["executions"], dates)
-            r = rendements.reindex(cours.index).ffill()
-            for d, pos in positions.items():
-                for t, q in pos.items():
-                    if q > 0 and t in r.columns:
-                        y, p = r.at[_ts(d), t], cours.at[_ts(d), t]
-                        if y == y and p == p:
-                            div_par_an[d.year] = div_par_an.get(d.year, 0) + q * p * y / 252
+        div_par_an = {} if rendements is None else _dividendes_par_an(sim["executions"], dates, cours, rendements)
         reports: list[tuple[int, float]] = []  # (année, perte restante)
         for an in sorted(set(gains_par_an) | set(div_par_an)):
             g = gains_par_an.get(an, 0)
@@ -138,25 +161,23 @@ def net_apres_impots(sim: dict, cours, rendements, enveloppe: str, taux: dict = 
             "part_du_gain_perdue_pct": round(100 * cout_total / gain, 1) if gain > 0 else 0.0}
 
 
-def _ts(d):
-    import pandas as pd
-    return pd.Timestamp(d)
-
-
 def _dernier(cours, t) -> float:
     s = cours[t].dropna()
     return float(s.iloc[-1]) if len(s) else 0.0
 
 
-def _positions_par_jour(executions: list[dict], dates: list[date]) -> dict:
-    """Quantités détenues à la fin de chaque jour."""
-    par_jour: dict[str, list[dict]] = {}
+def _dividendes_par_an(executions: list[dict], dates: list[date], cours, rendements) -> dict[int, float]:
+    """Dividendes estimés au jour le jour : valeur de chaque ligne le soir × rendement glissant / 252, sommés par année."""
+    import numpy as np
+    import pandas as pd
+    tickers = sorted({e["ticker"] for e in executions} & set(rendements.columns) & set(cours.columns))
+    colonne, ligne = {t: i for i, t in enumerate(tickers)}, {d.isoformat(): i for i, d in enumerate(dates)}
+    q = np.zeros((len(dates), len(tickers)))
     for e in executions:
-        par_jour.setdefault(str(e["date_heure"])[:10], []).append(e)
-    qte, res = {}, {}
-    for d in dates:
-        for e in par_jour.get(d.isoformat(), []):
-            signe = 1 if e["operation"] == "Achat" else -1
-            qte[e["ticker"]] = qte.get(e["ticker"], 0) + signe * _f(e["quantite"])
-        res[d] = dict(qte)
-    return res
+        if e["ticker"] in colonne:
+            q[ligne[str(e["date_heure"])[:10]], colonne[e["ticker"]]] += (1 if e["operation"] == "Achat" else -1) * _f(e["quantite"])
+    q, jours = q.cumsum(axis=0), pd.DatetimeIndex(dates)
+    p = cours[tickers].reindex(jours).to_numpy()
+    y = rendements[tickers].reindex(cours.index).ffill().reindex(jours).to_numpy()
+    par_jour = np.nansum(np.where(q > 0, q * p * y / 252, 0.0), axis=1)
+    return {int(a): float(x) for a, x in pd.Series(par_jour).groupby(jours.year).sum().items() if x}

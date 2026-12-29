@@ -17,7 +17,7 @@ import reveil  # noqa: E402
 LARGE = [f"T{i}" for i in range(60)]
 BASE = {"socle": {"ETF": 0.4}, "univers": ["T0", "T1"], "garder": 2, "score": "momentum", "fenetres_mois": [6, 12],
         "plafond_ligne": 0.3, "mois_entre_classements": 12, "rythme": "immediat"}
-CFG = {"frais_pct": 0.5, "min_ordre_eur": 10, "ticker_reference": "REF", "minutes_entre_commits_prix": 60}
+CFG = {"min_ordre_eur": 10, "ticker_reference": "REF", "minutes_entre_commits_prix": 60}
 
 
 def compte(**positions):

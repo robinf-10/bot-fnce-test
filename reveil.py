@@ -30,7 +30,6 @@ import fiscalite
 
 TICKER_OK = re.compile(r"^[A-Z0-9][A-Z0-9.\-=^]{0,19}$")
 MAX_ORDRES = 3
-FRAIS_PCT = 0.5
 TOLERANCE_PLAFOND = 0.005  # un demi-point du compte : les cours bougent entre la décision et le contrôle
 JOURS_SANS_RACHAT = 7  # calendaires (5 jours ouvrés) : pas de vente le matin et rachat le soir
 MODES = ("complet", "econome", "arret")
@@ -247,12 +246,12 @@ def achats_reserves(profil: str, ordres: list[dict], cours: dict[str, float], en
         if not montant:
             prix = _n(o.get("seuil_eur")) or cours.get(o["ticker"].strip(), 0)
             montant = (_n(o.get("quantite")) or 0) * prix
-        total += montant * _cout(o["ticker"].strip(), jour)
+        total += _tout_compris(montant, o["ticker"].strip(), enveloppe, jour)
     return round(total, 2)
 
 
-def _cout(ticker: str, jour: date | None) -> float:
-    return 1 + fiscalite.cout_achat_pct(ticker, jour or date.today(), FRAIS_PCT) / 100
+def _tout_compris(montant: float, ticker: str, enveloppe: str, jour: date | None) -> float:
+    return montant + fiscalite.cout_ordre(montant, fiscalite.TARIF, enveloppe, fiscalite.taxe_pct(ticker, jour or date.today()))
 
 
 def _n(x) -> float | None:
@@ -264,7 +263,7 @@ def _n(x) -> float | None:
 
 def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: dict, ordres: list[dict],
                       cours: dict[str, float], notes: list[dict], textes: dict[str, str],
-                      maintenant: datetime, univers: list[str] = (), large: list[str] = ()) -> tuple[str, list[str]]:
+                      maintenant: datetime, univers: list[str] = (), large: list[str] = (), min_cto: float = 0) -> tuple[str, list[str]]:
     """(prompt, tickers autorisés). `textes` : fiche, regles, et actus/<ticker>.
     `large` : autres titres achetables, trop nombreux pour être montrés (l'agent les trie avec l'outil `filtre`).
     `univers` : les titres de la doctrine (écurie du profil), achetables même sans cours dans le message."""
@@ -324,14 +323,16 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "STOP_LOSS (cours ≤ seuil), ACHAT_MARCHE / VENTE_MARCHE (seuil null). "
           "Un ordre passe seulement quand la Bourse du titre est ouverte (Europe 9h-17h30, États-Unis 15h30-22h, "
           "heure de Paris) ; sinon il attend l'ouverture, au cours de ce moment-là.",
-          "Achat : montant_eur (frais de 0,5 % en plus), la somme ne doit pas dépasser la liquidité libre. "
+          "Achat : montant_eur (frais en plus), la somme ne doit pas dépasser la liquidité libre ; "
+          f"en compte-titres, au moins {min_cto:g} € par achat. "
           "Vente : quantite, au plus ce que tu détiens. expire_le : AAAA-MM-JJ dans les 30 jours (null = 14 jours).",
           *([f"Taxe française : {fiscalite.TAXE_ACHAT_PCT:g} % de plus à l'achat (jamais à la vente) pour "
              f"{', '.join(t for t in tickers if t in fiscalite.TAXES) or 'aucun de ces tickers'} ; compte-la dans la liquidité. "
              "Les dividendes arrivent dans la poche du titre, moins 31,4 % d'impôt en compte-titres, sans impôt en PEA."]
             if jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS else []),
           f"Pas de rachat d'un titre que tu as vendu depuis moins de {JOURS_SANS_RACHAT} jours.",
-          "Coûts : un aller-retour (achat puis vente) coûte environ 1 % de frais, et une vente avec plus-value "
+          f"Coûts : chaque ordre, achat ou vente, coûte {fiscalite.TARIF.fixe_eur:g} € en compte-titres (2 % pour un aller-retour de 100 €, "
+          f"0,4 % pour 500 €) ; en PEA, pareil mais au plus {fiscalite.TARIF.pea_max_pct:g} % de l'ordre. Une vente avec plus-value "
           "en compte-titres coûte 31,4 % d'impôt sur le gain, prélevé le 15/09 de l'année suivante (en PEA, rien avant la sortie). "
           "N'agis que si le gain attendu dépasse nettement ces coûts : pas de petits allers-retours.",
           "Pour chaque ordre, ta prévision du rendement du titre sur 3 mois (prevision_3m_pct, en %) et une "
@@ -383,9 +384,10 @@ def previsions(reponse: dict, acceptes: list[dict]) -> dict:
 def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours: dict[str, float],
             autorises: list[str], types: set[str], jour: date, maintenant: datetime,
             vendus_recemment: set[str] = frozenset(), enquete: set[str] | None = None,
-            plafond_pct: float | None = None, hors_plafond: set[str] = frozenset()) -> tuple[list[dict], list[str]]:
+            plafond_pct: float | None = None, hors_plafond: set[str] = frozenset(), min_cto: float = 0) -> tuple[list[dict], list[str]]:
     """(ordres acceptés au format data/ordres.csv, motifs de refus). `enquete` : titres dont le dossier a été ouvert.
-    `plafond_pct` : part du compte (CTO + PEA) qu'un achat ne peut pas faire dépasser à une ligne, sauf `hors_plafond` (ETF)."""
+    `plafond_pct` : part du compte (CTO + PEA) qu'un achat ne peut pas faire dépasser à une ligne, sauf `hors_plafond` (ETF).
+    `min_cto` : le plus petit achat permis en compte-titres, où chaque ordre coûte 1 €."""
     acceptes, refus = [], []
     libres = {env: compta.poche(compte, env)["liquidite"] - achats_reserves(profil, ordres, cours, env, jour)
               for env in ("CTO", "PEA")}
@@ -417,9 +419,11 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
         if motif is None and typ.startswith("ACHAT") and enquete is not None and t not in enquete:
             motif = f"achat sans enquête (dossier `societe` de {t} pas ouvert)"
         if motif is None and typ.startswith("ACHAT"):
-            cout = _montant(o, cours) * _cout(t, jour)
+            cout = _tout_compris(_montant(o, cours), t, env, jour)
             if cout <= 0:
                 motif = "montant manquant"
+            elif env == "CTO" and _montant(o, cours) < min_cto:
+                motif = f"achat de moins de {min_cto:g} € en compte-titres"
             elif cout > libres[env] + 0.01:
                 motif = f"liquidité libre {env} insuffisante ({cout:.2f} € > {libres[env]:.2f} €)"
             elif plafond_pct and t not in hors_plafond:

@@ -194,6 +194,14 @@ class TestModesEtRachat(unittest.TestCase):
         self.assertIn("vendu il y a moins", refus[0])
         self.assertEqual(reveil.ventes_recentes(ex, "2 Value", date(2027, 1, 5)), set())
 
+    def test_petit_achat_refuse_en_compte_titres_seulement(self):
+        args = ("2 Value", dict(compte(), pea={"liquidite": 100.0, "positions": {}}), [], {"AAPL": 190, "MC.PA": 500}, ["AAPL", "MC.PA"], TYPES,
+                date(2026, 12, 21), MAINTENANT)
+        rep = lambda **k: {"decision": "ordres", "ordres": [ordre_rep(**k)]}
+        self.assertIn("moins de 100 €", reveil.valider(rep(montant_eur=99), *args, min_cto=100)[1][0])
+        self.assertEqual(reveil.valider(rep(montant_eur=100), *args, min_cto=100)[1], [])
+        self.assertEqual(reveil.valider(rep(ticker="MC.PA", enveloppe="PEA", montant_eur=50), *args, min_cto=100)[1], [])
+
     def test_achat_sans_enquete_refuse(self):
         rep = {"decision": "ordres", "ordres": [ordre_rep()]}
         args = (rep, "2 Value", compte(), [], {"AAPL": 190}, ["AAPL"], TYPES, date(2026, 12, 21), MAINTENANT)

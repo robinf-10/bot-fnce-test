@@ -106,15 +106,16 @@ TYPES = {
     "VENTE_MARCHE": ("Vente", lambda cours, seuil: True),
 }
 
+MIN_PEA = 10  # €, le plus petit achat en PEA
+
 CONFIG_DEFAUT = {
-    "frais_pct": 0.5,
     "seuil_alerte_pct": 5.0,
     "minutes_entre_commits_prix": 60,
     "git_sync": True,
     "ticker_reference": "DCAM.PA",
     "heure_bilan": "22:30",
     "heure_strategies": "09:30",
-    "min_ordre_eur": 10,
+    "min_ordre_eur": 10,  # en compte-titres, où un ordre coûte 1 € ; en PEA les frais sont en %, MIN_PEA suffit
     "arret_general": False,  # true : plus aucun ordre (algos, agents, mixtes) ni réveil, dès le passage suivant
     "plafond_ligne_pct": {},  # {profil: % du compte au plus sur une action}, contrôlé à chaque achat d'un agent ; ETF exceptés
     "reveils_actifs": True,
@@ -495,7 +496,7 @@ def bourse_ouverte(ticker: str, jour_cours: str | None, maintenant: datetime) ->
     return bool(s) and jour_cours == jour.isoformat() and s[0] <= maintenant < s[1]
 
 
-def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
+def traiter_ordres(ordres: list[dict], cours: dict[str, dict], tarif,
                    maintenant: datetime, comptes: dict | None = None, fermes: set[str] = frozenset()) -> list[dict]:
     """Met à jour le statut des ordres (en place) et renvoie les exécutions.
 
@@ -531,14 +532,14 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
             o["statut"] = "erreur_quantite"
             continue
         quantite = round(quantite, 6)
-        cout_pct = fiscalite.cout_achat_pct(o["ticker"].strip(), aujourd_hui, frais_pct) if operation == "Achat" else frais_pct
+        taxe = fiscalite.taxe_pct(o["ticker"].strip(), aujourd_hui) if operation == "Achat" else 0.0
         enveloppe = (o.get("enveloppe") or "CTO").strip().upper()
         if operation == "Vente" and comptes and o["profil"] in comptes:
             detenu = compta.poche(comptes[o["profil"]], enveloppe)["positions"].get(o["ticker"].strip(), {}).get("quantite", 0)
             if 1e-9 < abs(detenu - quantite) <= 1e-6:
                 quantite = detenu  # après une division, la ligne a plus de 6 décimales : tout vendre, sans laisser de miette
         montant = round(quantite * prix, 2)
-        frais = round(montant * cout_pct / 100, 2)
+        frais = round(fiscalite.cout_ordre(montant, tarif, enveloppe, taxe), 2)
         if comptes is not None:
             erreur = compta.verifier_ordre(comptes, o["profil"], operation, o["ticker"].strip(),
                                            quantite, montant + frais, enveloppe)
@@ -548,11 +549,11 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], frais_pct: float,
                 continue  # l'argent viendra d'une vente qui attend l'ouverture d'une autre Bourse
             if erreur == "erreur_liquidite" and type_ordre == "ACHAT_MARCHE" and montant_vise and str(o.get("raison", "")).startswith("bot :"):
                 # les ventes ont rapporté un peu moins que prévu : l'algo achète avec ce qui reste (un centime de marge pour les arrondis)
-                reste = (compta.poche(comptes[o["profil"]], enveloppe)["liquidite"] - 0.01) / (1 + cout_pct / 100)
-                if reste >= CONFIG_DEFAUT["min_ordre_eur"]:
+                reste = fiscalite.achat_possible(compta.poche(comptes[o["profil"]], enveloppe)["liquidite"] - 0.01, tarif, enveloppe, taxe)
+                if reste >= MIN_PEA:
                     quantite = int(reste / prix * 1e6) / 1e6
                     montant = round(quantite * prix, 2)
-                    frais = round(montant * cout_pct / 100, 2)
+                    frais = round(fiscalite.cout_ordre(montant, tarif, enveloppe, taxe), 2)
                     erreur = compta.verifier_ordre(comptes, o["profil"], operation, o["ticker"].strip(), quantite, montant + frais, enveloppe)
             if erreur:
                 o["statut"] = erreur
@@ -740,7 +741,7 @@ def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: d
             continue  # réessayer au passage suivant : sinon le classement du mois serait perdu
         bloques = strategies.bloques_par_stops(executions, profil, periode)
         nouveaux += strategies.ordres_du_jour(profil, strat, comptes[profil], prix, jour,
-                                              cfg["frais_pct"], cfg["min_ordre_eur"], reequilibrer, bloques)
+                                              fiscalite.TARIF, cfg["min_ordre_eur"], reequilibrer, bloques)
         nouveaux += ordres_pea_du_bot(profil, strat if fixe else {}, comptes[profil], prix, jour, cfg)
         faits.add(profil)
     etat["strategies_faites"] = {jour.isoformat(): sorted(faits)}
@@ -750,11 +751,11 @@ def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: d
 def ordres_pea_du_bot(profil: str, strat: dict, compte: dict, prix: dict, jour: date, cfg: dict) -> list[dict]:
     """La poche PEA suit la règle du profil si toutes ses cibles y ont droit (Passif) ; sinon, l'ETF de la Référence."""
     if strat.get("cibles") and all(fiscalite.eligible_pea(t) for t in strat["cibles"]):
-        ordres = strategies.ordres_du_jour(profil, strat, compte["pea"], prix, jour, cfg["frais_pct"], cfg["min_ordre_eur"])
+        ordres = strategies.ordres_du_jour(profil, strat, compte["pea"], prix, jour, fiscalite.TARIF, MIN_PEA, enveloppe="PEA")
         return [{**o, "id": o["id"].replace("-auto", "-pea"), "enveloppe": "PEA"} for o in ordres]
     liquide = (compte.get("pea") or {}).get("liquidite", 0.0)
-    montant = int(liquide / (1 + cfg["frais_pct"] / 100) * 100) / 100  # arrondi vers le bas : frais compris
-    if montant < cfg["min_ordre_eur"]:
+    montant = int(fiscalite.achat_possible(liquide, fiscalite.TARIF, "PEA") * 100) / 100  # arrondi vers le bas : frais compris
+    if montant < MIN_PEA:
         return []
     slug = re.sub(r"[^a-z0-9]", "", profil.lower())
     return [{"id": f"{jour:%Y%m%d}-{slug}-pea", "cree_le": jour.isoformat(), "profil": profil,
@@ -959,7 +960,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
         textes["part_pea"] = compta.part_pea(cfg["part_pea_pct"], profil)
 
-        plafond = {"plafond_pct": cfg["plafond_ligne_pct"].get(profil), "hors_plafond": etf_connus()}
+        plafond = {"plafond_pct": cfg["plafond_ligne_pct"].get(profil), "hors_plafond": etf_connus(), "min_cto": cfg["min_ordre_eur"]}
         large = liste_large(jour, agent=True).get(profil, [])
         textes["agent_seul"] = profil not in liste_large(jour)
         # les grandes sociétés qui entrent en Bourse ne vont pas dans la doctrine des petites sociétés
@@ -967,7 +968,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
 
         def dossier(univers: list[str]) -> tuple[str, list[str]]:
             return reveil.construire_prompt(profil, evenements, compte, resume, ordres, cours, lire_csv(NOTES), textes,
-                                            maintenant, univers, large)
+                                            maintenant, univers, large, plafond["min_cto"])
 
         # une liste de 500 titres ne se lit pas : l'agent voit les siens et ses ETF, et cherche les autres avec `filtre`
         prompt, autorises = dossier([t for t in univers_du_profil(profil, cfg) if t not in set(large)])
@@ -1330,7 +1331,7 @@ def passage(cfg: dict, sync: bool) -> None:
         for profil in en_retard:
             avis += mixte.appliquer(None, profil, ordres, prix_actuels, maintenant)[0]
         fermes = {t for t, i in cours.items() if not bourse_ouverte(t, i["jour"], maintenant)}
-        executions = traiter_ordres(ordres, cours, cfg["frais_pct"], maintenant, comptes, fermes)
+        executions = traiter_ordres(ordres, cours, fiscalite.TARIF, maintenant, comptes, fermes)
     deja = set(etat.get("alertes_envoyees", []))
     alertes = detecter_alertes(cours, cfg["seuil_alerte_pct"], deja, maintenant)
     etat["alertes_envoyees"] = sorted(c for c in deja if c[:10] >= (jour - timedelta(days=7)).isoformat())
