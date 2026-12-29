@@ -31,6 +31,11 @@ class TestOrdres(unittest.TestCase):
         self.assertAlmostEqual(ex[0]["montant_eur"], 50, places=1)
         self.assertAlmostEqual(ex[0]["frais_eur"], 0.25, places=2)
 
+    def test_quantite_negative_refusee(self):
+        o = [ordre(type="VENTE_MARCHE", quantite="-2", montant_eur="", seuil_eur="")]
+        self.assertEqual(self.run_ordres(o, 79000), [])  # sinon une « vente » de -2 crée des titres
+        self.assertEqual(o[0]["statut"], "erreur_quantite")
+
     def test_achat_limite_pas_touche(self):
         o = [ordre()]
         self.assertEqual(self.run_ordres(o, 81000), [])

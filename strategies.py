@@ -152,7 +152,9 @@ def ordres_du_jour(profil: str, strat: dict, compte: dict, cours: dict[str, floa
     reequilibrer=True force un retour aux cibles (classement mensuel du momentum) ; sinon le
     rééquilibrage n'a lieu que si une ligne s'écarte de sa cible de plus de `ecart_max`.
     """
-    cibles, plafonds = strat["cibles"], strat.get("plafonds", {})
+    plafonds = strat.get("plafonds", {})
+    # des poids calculés peuvent dépasser un plafond : la vente « vers la cible » aurait alors une quantité négative
+    cibles = {t: min(w, plafonds.get(t, 1)) for t, w in strat["cibles"].items()}
     if any(t not in cours for t in list(cibles) + list(compte["positions"])):
         return []  # un cours manque : on attend plutôt que de déséquilibrer
     valeurs = {t: p["quantite"] * cours[t] for t, p in compte["positions"].items() if p["quantite"] > 1e-9}

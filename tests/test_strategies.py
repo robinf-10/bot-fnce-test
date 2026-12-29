@@ -313,6 +313,12 @@ class TestFraisFixes(unittest.TestCase):
         o = strategies.ordres_du_jour("10 Alternatif", s, compte(210, A=60, B=330), self.PRIX, MARDI, self.T, 100)
         self.assertEqual([(x["ticker"], x["montant_eur"]) for x in o], [("A", 179.0)])  # 40 % de 600 €, pas plus
 
+    def test_une_cible_calculee_au_dessus_du_plafond(self):
+        s = {"cibles": {"A": 0.5, "B": 0.5}, "plafonds": {"A": 0.3}, "rythme": "immediat"}
+        o = strategies.ordres_du_jour("10 Alternatif", s, compte(0, A=400, B=600), self.PRIX, MARDI, self.T, 100)
+        self.assertEqual([(x["type"], x["ticker"], x["quantite"]) for x in o], [("VENTE_MARCHE", "A", 100)])  # vers 30 %, jamais -100
+        self.assertEqual(strategies.ordres_du_jour("10 Alternatif", s, compte(0, A=310, B=690), self.PRIX, MARDI, self.T, 100)[0]["quantite"], 10)
+
     def test_en_pea_un_petit_ordre_paie_un_demi_pourcent(self):
         o = strategies.ordres_du_jour("1 Passif", {"cibles": {"A": 1}, "rythme": "immediat"}, compte(50), self.PRIX, MARDI, self.T, 10, enveloppe="PEA")
         self.assertEqual(o[0]["montant_eur"], 49.75)

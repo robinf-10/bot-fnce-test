@@ -528,7 +528,7 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], tarif,
         montant_vise = nombre(o.get("montant_eur"))
         if quantite is None and montant_vise:
             quantite = montant_vise / prix
-        if not quantite:
+        if not quantite or quantite < 0:
             o["statut"] = "erreur_quantite"
             continue
         quantite = round(quantite, 6)
