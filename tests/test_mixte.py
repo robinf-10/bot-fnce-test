@@ -237,5 +237,36 @@ class TestCircuit(unittest.TestCase):
         self.assertEqual({a["avis"] for a in bot.lire_csv(bot.MIXTE)}, {"sans_avis"})
 
 
+class TestArgentReserve(unittest.TestCase):
+    """Algo qui choisit 4 titres une fois par an : le titre freiné reste choisi, son argent l'attend."""
+    STRAT = {"univers": list("ABCDE"), "score": "momentum", "fenetres_mois": [6, 12], "garder": 4, "plafond_ligne": 0.4,
+             "mois_entre_classements": 12, "rythme": "immediat"}
+
+    def matin(self, jour, ordres, positions=("A", "B", "C"), liquidite=225.0):
+        compte = {"liquidite": liquidite, "positions": {t: {"quantite": 2.25, "pmp": 100.0} for t in positions}, "pea": {}}
+        histo = lambda ts: {t: [100 + i * (5 - "ABCDE".index(t)) * .1 for i in range(270)] for t in ts}
+        cours = lambda ts, devises: {t: {"cours_eur": 100.0} for t in ts}
+        with mock.patch("sys.stdout"):
+            return bot.ordres_des_bots({M: self.STRAT}, {M: compte}, cours("ABC", {}), jour, {"frais_pct": 0.5, "min_ordre_eur": 10},
+                                       {}, historique=histo, lire_cours=cours, ordres=ordres)
+
+    def test_l_argent_attend_puis_l_ordre_revient(self):
+        ordres = [propose("d1", "D", montant_eur=225)]
+        ordres += mixte.appliquer({"avis": [avis("d1")]}, M, ordres, {"D": 100.0}, MAINTENANT, 10)[1]
+        for jour in (date(2027, 1, 5), date(2027, 2, 3)):  # frein en cours : rien ne part, ni vers D ni vers les autres
+            self.assertEqual(mixte.proposer(self.matin(jour, ordres), ordres, jour), [])
+        jour = date(2027, 2, 4)
+        self.assertEqual([(o["ticker"], o["statut"]) for o in mixte.proposer(self.matin(jour, ordres), ordres, jour)], [("D", "propose")])
+        self.assertEqual(mixte.retenus(ordres, M, date(2028, 1, 1)), [])  # classement suivant : le frein est oublié
+
+    def test_sans_frein_rien_ne_change(self):
+        self.assertEqual({o["ticker"] for o in self.matin(date(2027, 1, 5), [])}, {"A", "B", "C"})
+
+    def test_tout_freine_ne_reclasse_pas(self):
+        ordres = [propose(f"x{t}", t, statut="freine", expire_le="2027-02-03") for t in "ABCD"]
+        with mock.patch.object(bot.strategies, "scorer", side_effect=AssertionError("reclassé")):
+            self.matin(date(2027, 1, 5), ordres, positions=(), liquidite=900.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -287,7 +287,7 @@ def _sous_tendance(c: list[float], jours: int) -> bool:
 
 
 def cibles_du_jour(strat: dict, compte: dict, jour: date, historique,
-                   premier_du_mois: bool | None = None, rendements=None) -> tuple[dict | None, bool]:
+                   premier_du_mois: bool | None = None, rendements=None, freines=()) -> tuple[dict | None, bool]:
     """(stratégie avec ses poids cibles du jour, rééquilibrer ?).
 
     Modèles : poids fixes ; momentum (`univers`) ; pondération par inverse de la volatilité ; filtre de tendance
@@ -295,6 +295,7 @@ def cibles_du_jour(strat: dict, compte: dict, jour: date, historique,
     socle d'ETF à poids fixe (`socle`, `score`, `plafond_ligne`). `rendements(tickers)` : rendements du dividende. Les poids dynamiques sont recalculés
     chaque jour pour l'argent frais ; on ne revend pour rééquilibrer qu'au jour de classement : le 1er jour ouvré
     du mois, tous les `mois_entre_classements` mois. `premier_du_mois` : le backtest connaît les fériés.
+    `freines` : titres choisis au dernier classement mais retenus par l'agent du mixte ; leur part reste réservée.
     """
     if not a_besoin_d_historique(strat):
         return strat, False
@@ -317,7 +318,7 @@ def cibles_du_jour(strat: dict, compte: dict, jour: date, historique,
     reequilibrer = False
     if "univers" in strat:
         poids, socle = poids_selection(strat), strat.get("socle", {})
-        detenus = [t for t in compte["positions"] if t in strat["univers"]]
+        detenus = [t for t in dict.fromkeys([*compte["positions"], *freines]) if t in strat["univers"]]
         if classement or not detenus:
             r = rendements(strat["univers"]) if strat.get("score") == "rendement_dividende" and rendements else None
             top = scorer(strat, histo(), r)

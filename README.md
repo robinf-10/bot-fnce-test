@@ -69,7 +69,8 @@ mixte, la même pour les trois. L'agent la trie avec l'outil `filtre` ; ses cour
 
 **Mixte** (`mixte.py`, à partir de `mixte_depuis`) : « <profil> (mixte) » part d'une copie du compte du jumeau et joue la même
 stratégie, mais un agent examine chaque ordre avant son départ. Il confirme, réduit, reporte ou bloque ; un frein doit
-citer un fait daté et sa source. Sans avis au bout de 3 heures, l'ordre passe tel quel. Les stops ne sont pas freinables.
+citer un fait daté et sa source. L'argent d'un achat freiné reste réservé à ce titre, que l'algo repropose à la fin du
+frein. Sans avis au bout de 3 heures, l'ordre passe tel quel. Les stops ne sont pas freinables.
 Chaque avis est gardé dans `data/mixte.csv` pour être noté.
 
 ## Ce que ce repo ne contient pas

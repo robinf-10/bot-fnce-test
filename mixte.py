@@ -72,6 +72,12 @@ def proposer(nouveaux: list[dict], ordres: list[dict], jour: date) -> list[dict]
     return res
 
 
+def retenus(ordres: list[dict], profil: str, depuis: date) -> list[str]:
+    """Titres dont l'achat a été freiné depuis le dernier classement : toujours choisis par l'algo, même le frein fini."""
+    return [o["ticker"] for o in ordres if o["profil"] == profil and o.get("statut") == "freine" and _sens(o) == "Achat"
+            and o["cree_le"] >= depuis.isoformat()]
+
+
 def en_attente(ordres: list[dict], depuis: dict[str, str], maintenant: datetime) -> tuple[dict[str, str], set[str]]:
     """({profil: heure de la proposition}, profils en retard). Les propositions d'un jour passé expirent (en place),
     l'algo les refait le matin. En retard : l'avis n'est pas venu à temps, les ordres doivent passer tels quels."""

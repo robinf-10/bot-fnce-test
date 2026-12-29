@@ -708,7 +708,7 @@ def dividendes_nouveaux(par_ticker: dict, prix: list[dict], connus: list[dict], 
 
 def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: dict, etat: dict,
                     historique=recuperer_historique, executions: list[dict] = (),
-                    rendements=recuperer_rendements, lire_cours=recuperer_cours) -> list[dict]:
+                    rendements=recuperer_rendements, lire_cours=recuperer_cours, ordres: list[dict] = ()) -> list[dict]:
     """Une fois par jour ouvré et par profil : les ordres imposés par strategies.json. Un titre choisi dans la liste large
     n'a pas encore de cours : il est demandé ici et ajouté à `cours`."""
     historique, rendements = une_seule_fois(historique), une_seule_fois(rendements)
@@ -725,9 +725,10 @@ def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: d
             faits.add(profil)
             continue
         reequilibrer, fixe = False, not strategies.a_besoin_d_historique(strat)
+        periode = strategies.debut_periode(jour, strat.get("mois_entre_classements", 1))
         if not fixe:
-            strat, reequilibrer = strategies.cibles_du_jour(strat, comptes[profil], jour, historique,
-                                                            rendements=rendements)
+            strat, reequilibrer = strategies.cibles_du_jour(strat, comptes[profil], jour, historique, rendements=rendements,
+                                                            freines=mixte.retenus(ordres, profil, periode))
             if strat is None:
                 continue  # historique incomplet : réessayer au passage suivant
             if "classement" in strat:
@@ -737,8 +738,7 @@ def ordres_des_bots(strats: dict, comptes: dict, cours: dict, jour: date, cfg: d
             prix = {t: i["cours_eur"] for t, i in cours.items()}
         if any(t not in prix for t in [*strat["cibles"], *comptes[profil]["positions"]]):
             continue  # réessayer au passage suivant : sinon le classement du mois serait perdu
-        bloques = strategies.bloques_par_stops(
-            executions, profil, strategies.debut_periode(jour, strat.get("mois_entre_classements", 1)))
+        bloques = strategies.bloques_par_stops(executions, profil, periode)
         nouveaux += strategies.ordres_du_jour(profil, strat, comptes[profil], prix, jour,
                                               cfg["frais_pct"], cfg["min_ordre_eur"], reequilibrer, bloques)
         nouveaux += ordres_pea_du_bot(profil, strat if fixe else {}, comptes[profil], prix, jour, cfg)
@@ -1325,7 +1325,7 @@ def passage(cfg: dict, sync: bool) -> None:
         # Paris fermé (férié) : les ordres du jour expireraient sans être passés, les règles attendent le lendemain
         paris_cote = cours.get(cfg["ticker_reference"], {}).get("jour") == jour.isoformat()
         if paris_cote and jour.weekday() < 5 and maintenant.strftime("%H:%M") >= cfg["heure_strategies"]:
-            ordres += mixte.proposer(ordres_des_bots(strats, comptes, cours, jour, cfg, etat, executions=passe), ordres, jour)
+            ordres += mixte.proposer(ordres_des_bots(strats, comptes, cours, jour, cfg, etat, executions=passe, ordres=ordres), ordres, jour)
         etat["mixte_en_attente"], en_retard = mixte.en_attente(ordres, etat.get("mixte_en_attente", {}), maintenant)
         for profil in en_retard:
             avis += mixte.appliquer(None, profil, ordres, prix_actuels, maintenant)[0]
