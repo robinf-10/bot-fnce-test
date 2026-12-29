@@ -104,6 +104,54 @@ class TestBourseFermee(unittest.TestCase):
         self.assertEqual([(e["ticker"], e["cours_eur"]) for e in ex], [("VTV", 101), ("DCAM.PA", 6)])
 
 
+class TestChange(unittest.TestCase):
+    """Compte-titres : les dollars d'une vente paient l'achat suivant à New York ; le reste est changé, 1 % au-delà de 1 000 € par mois."""
+
+    def passer(self, comptes, jour=MAINTENANT, **kw):
+        cours = {t: {"cours_eur": 10.0} for t in ("AAPL", "KO", "MC.PA", "DCAM.PA", "BTC-EUR")}
+        o = ordre(**{"seuil_eur": "", "expire_le": "", **kw})
+        ex = bot.traiter_ordres([o], cours, bot.fiscalite.TARIF, jour, comptes)
+        return (ex[0]["frais_eur"], ex[0]["change_eur"]) if ex else o["statut"]
+
+    def test_les_dollars_et_la_limite_du_mois(self):
+        comptes = compta.calculer_comptes(["1 Passif"], [{"date": "2026-01-01", "montant_eur": "5000"}], [], MAINTENANT.date())
+        achat = lambda t, q, **k: self.passer(comptes, profil="1 Passif", type="ACHAT_MARCHE", ticker=t, quantite=q, **k)  # noqa: E731
+        vente = lambda t, q: self.passer(comptes, profil="1 Passif", type="VENTE_MARCHE", ticker=t, quantite=q)  # noqa: E731
+        self.assertEqual(achat("AAPL", 80), (1, 800))
+        self.assertEqual(achat("KO", 70), (6, 700))  # 1 500 € changés : 1 % sur 500
+        self.assertEqual(vente("AAPL", 80), (1, 0))  # 800 € restent en dollars
+        self.assertEqual(achat("KO", 50), (1, 0))
+        self.assertAlmostEqual(comptes["1 Passif"]["dollars"], 300)
+        self.assertEqual(achat("BTC-EUR", 30), (4.47 + 3, 0))  # la crypto compte dans la limite, déjà dépassée
+        self.assertEqual(achat("DCAM.PA", 100), (1, 0))  # assez d'euros : les dollars ne bougent pas
+        libre = comptes["1 Passif"]["liquidite"] - 300
+        frais, change = achat("DCAM.PA", (libre + 100) // 10)  # il manque des euros : des dollars reviennent en euros
+        self.assertLess(change, 0)
+        self.assertAlmostEqual(frais, 1 - change / 100, places=2)
+        plus_tard = MAINTENANT + timedelta(days=40)
+        self.assertEqual(self.passer(comptes, plus_tard, profil="1 Passif", type="VENTE_MARCHE", ticker="DCAM.PA", quantite=100)[1], 0)
+        self.assertEqual(achat("AAPL", 80, jour=plus_tard)[0], 1)  # nouveau mois, nouvelle limite
+
+    def test_le_journal_redonne_les_memes_dollars(self):
+        v = [{"date": "2026-01-01", "montant_eur": "3000"}]
+        comptes = compta.calculer_comptes(["1 Passif"], v, [], MAINTENANT.date())
+        cours, ex = {t: {"cours_eur": 10.0} for t in ("AAPL", "MC.PA")}, []
+        for t, typ, q in (("AAPL", "ACHAT_MARCHE", 250), ("AAPL", "VENTE_MARCHE", 100), ("MC.PA", "ACHAT_MARCHE", 60)):
+            ex += bot.traiter_ordres([ordre(profil="1 Passif", type=typ, ticker=t, quantite=q, seuil_eur="", expire_le="")], cours,
+                                     bot.fiscalite.TARIF, MAINTENANT, comptes)
+        relu = compta.calculer_comptes(["1 Passif"], v, [{k: str(x) for k, x in e.items()} for e in ex], MAINTENANT.date())["1 Passif"]
+        self.assertGreater(relu["dollars"], 0)
+        for k in ("liquidite", "dollars"):
+            self.assertAlmostEqual(relu[k], comptes["1 Passif"][k], places=2)
+        self.assertEqual(relu["change_mois"], comptes["1 Passif"]["change_mois"])
+
+    def test_l_algo_achete_un_peu_moins_si_le_change_ne_tient_pas(self):
+        comptes = compta.calculer_comptes(["1 Passif"], [{"date": "2026-01-01", "montant_eur": "3000"}], [], MAINTENANT.date())
+        frais, change = self.passer(comptes, profil="1 Passif", type="ACHAT_MARCHE", ticker="AAPL", quantite="", montant_eur=2999, raison="bot : cible")
+        self.assertAlmostEqual(frais, 1 + (change - 1000) / 100, places=2)
+        self.assertTrue(0 <= comptes["1 Passif"]["liquidite"] < 1)
+
+
 class TestAlertes(unittest.TestCase):
     def test_alerte_une_fois_par_jour(self):
         cours = {"BTC-EUR": {"cours_eur": 94, "cloture_veille_eur": 100}}

@@ -80,6 +80,21 @@ class TestTarif(unittest.TestCase):
                     self.assertAlmostEqual(m + fiscalite.cout_ordre(m, tarif, env, 0.4), budget)
         self.assertEqual(fiscalite.achat_possible(0.5, self.T), 0)
 
+    def test_une_crypto_paie_1_49_pourcent_avec_un_minimum(self):
+        cout = lambda m, t=self.T: fiscalite.cout_ordre(m, t, ticker="BTC-EUR")  # noqa: E731
+        self.assertEqual([cout(m) for m in (50, 120, 180)], [1.99, 2.49, 2.99])
+        self.assertAlmostEqual(cout(1000), 14.9)
+        self.assertEqual(cout(1000, 0.5), 5)  # les essais déjà publiés gardent leur modèle
+        for budget in (100, 101, 150.5, 201, 5000):
+            m = fiscalite.achat_possible(budget, self.T, ticker="BTC-EUR")
+            self.assertLessEqual(m + cout(m), budget + 1e-9)
+            self.assertGreater(m + cout(m), budget * 0.99)
+
+    def test_change_un_pourcent_au_dela_de_mille_euros_par_mois(self):
+        self.assertEqual([fiscalite.frais_change(m, deja, self.T) for m, deja in ((1000, 0), (1500, 0), (300, 900), (300, 2000))], [0, 5, 2, 3])
+        self.assertEqual(fiscalite.frais_change(5000, 0, 0.5), 0)
+        self.assertEqual([fiscalite.en_dollars(t) for t in ("AAPL", "BRK-B", "MC.PA", "BTC-EUR", "")], [True, True, False, False, False])
+
 
 if __name__ == "__main__":
     unittest.main()

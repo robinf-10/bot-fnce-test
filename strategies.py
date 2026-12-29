@@ -169,7 +169,7 @@ def ordres_du_jour(profil: str, strat: dict, compte: dict, cours: dict[str, floa
         n += 1
         ordres.append(_ordre(profil, jour, f"auto{n}", "VENTE_MARCHE", t, raison, quantite=valeur / cours[t]))
         apres[t] -= valeur
-        produit += valeur - fiscalite.cout_ordre(valeur, tarif, enveloppe)
+        produit += valeur - fiscalite.cout_ordre(valeur, tarif, enveloppe, ticker=t)
 
     # 1. une ligne au-dessus de son plafond revient à sa cible
     for t, plafond in plafonds.items():
@@ -199,7 +199,7 @@ def ordres_du_jour(profil: str, strat: dict, compte: dict, cours: dict[str, floa
     budget = min(budget, sum(manques.values()) or budget)  # le reste doit rester liquide (stop, frein du mixte, part gardée)
 
     def achat(t: str, part: float) -> float:
-        return int(fiscalite.achat_possible(part, tarif, enveloppe, fiscalite.taxe_pct(t, jour)) * 100) / 100
+        return int(fiscalite.achat_possible(part, tarif, enveloppe, fiscalite.taxe_pct(t, jour), t) * 100) / 100
 
     def montant(t: str) -> float:
         return achat(t, min(budget * poids[t] / sum(poids.values()), plafonds.get(t, 1) * total - apres.get(t, 0)))

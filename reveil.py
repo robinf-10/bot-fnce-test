@@ -251,7 +251,7 @@ def achats_reserves(profil: str, ordres: list[dict], cours: dict[str, float], en
 
 
 def _tout_compris(montant: float, ticker: str, enveloppe: str, jour: date | None) -> float:
-    return montant + fiscalite.cout_ordre(montant, fiscalite.TARIF, enveloppe, fiscalite.taxe_pct(ticker, jour or date.today()))
+    return montant + fiscalite.cout_ordre(montant, fiscalite.TARIF, enveloppe, fiscalite.taxe_pct(ticker, jour or date.today()), ticker)
 
 
 def _n(x) -> float | None:
@@ -332,7 +332,11 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
             if jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS else []),
           f"Pas de rachat d'un titre que tu as vendu depuis moins de {JOURS_SANS_RACHAT} jours.",
           f"Coûts : chaque ordre, achat ou vente, coûte {fiscalite.TARIF.fixe_eur:g} € en compte-titres (2 % pour un aller-retour de 100 €, "
-          f"0,4 % pour 500 €) ; en PEA, pareil mais au plus {fiscalite.TARIF.pea_max_pct:g} % de l'ordre. Une vente avec plus-value "
+          f"0,4 % pour 500 €) ; en PEA, pareil mais au plus {fiscalite.TARIF.pea_max_pct:g} % de l'ordre. "
+          f"Une cryptomonnaie coûte {f'{fiscalite.TARIF.crypto_pct:g}'.replace('.', ',')} % (au moins 1,99 à 2,99 € sous 200 €). Change : {fiscalite.TARIF.change_pct:g} % sur ce qui dépasse "
+          f"{fiscalite.CHANGE_LIBRE_EUR:g} € changés dans le mois, crypto comprise ; les dollars d'une vente à New York restent en dollars "
+          "et paient sans change l'achat suivant à New York, pas un achat en Europe. "
+          "Une vente avec plus-value "
           "en compte-titres coûte 31,4 % d'impôt sur le gain, prélevé le 15/09 de l'année suivante (en PEA, rien avant la sortie). "
           "N'agis que si le gain attendu dépasse nettement ces coûts : pas de petits allers-retours.",
           "Pour chaque ordre, ta prévision du rendement du titre sur 3 mois (prevision_3m_pct, en %) et une "
@@ -420,6 +424,7 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
             motif = f"achat sans enquête (dossier `societe` de {t} pas ouvert)"
         if motif is None and typ.startswith("ACHAT"):
             cout = _tout_compris(_montant(o, cours), t, env, jour)
+            cout += compta.changer(compte, "Achat", t, _montant(o, cours), 0.0, env, str(jour or date.today())[:7], fiscalite.TARIF)[1]
             if cout <= 0:
                 motif = "montant manquant"
             elif env == "CTO" and _montant(o, cours) < min_cto:

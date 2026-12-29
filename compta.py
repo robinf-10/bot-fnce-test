@@ -140,14 +140,46 @@ def _verser_dividende(c: dict, d: dict) -> None:
             continue
         impot = round(brut * TAUX_CTO, 2) if q_poche is c else 0.0
         q_poche["liquidite"] += brut - impot
+        if q_poche is c and fiscalite.en_dollars(d["ticker"]):
+            c["dollars"] = c.get("dollars", 0.0) + brut - impot
         c["impots"] = round(c["impots"] + impot, 2)
         c["impots_payes"] = round(c.get("impots_payes", 0.0) + impot, 2)
         c["dividendes"] = round(c.get("dividendes", 0.0) + brut, 2)
 
 
+def changer(c: dict, operation: str, ticker: str, montant: float, frais: float, enveloppe: str, mois: str, tarif) -> tuple[float, float]:
+    """(euros changés pour cet ordre : + en dollars, − en euros ; frais de change). Le produit d'une vente à New York reste en dollars
+    et paie les achats suivants ; seul le reste est changé. Une crypto se paie en euros mais compte dans la limite du mois.
+
+    shortcut: les dollars gardés valent leur prix en euros du jour de la vente, à revoir si un compte en garde des mois."""
+    if (enveloppe or "CTO").strip().upper() == "PEA":
+        return 0.0, 0.0
+    dollars, change = c.get("dollars", 0.0), 0.0
+    if operation == "Achat":
+        if fiscalite.en_dollars(ticker):
+            change = max(0.0, montant - dollars)
+        else:
+            change = -min(dollars, max(0.0, montant + frais - (c["liquidite"] - dollars)))
+    m, deja = c.get("change_mois", ("", 0.0))
+    return change, fiscalite.frais_change(abs(change) + (montant if fiscalite.est_crypto(ticker) else 0.0), deja if m == mois else 0.0, tarif)
+
+
+def _suivre_dollars(c: dict, e: dict, montant: float) -> None:
+    change, mois = _f(e.get("change_eur") or 0), e["date_heure"][:7]
+    if fiscalite.en_dollars(e["ticker"]):
+        change_net = change + (montant if e["operation"] == "Vente" else -montant)
+    else:
+        change_net = change
+    c["dollars"] = max(0.0, c.get("dollars", 0.0) + change_net)
+    m, deja = c.get("change_mois", ("", 0.0))
+    c["change_mois"] = (mois, (deja if m == mois else 0.0) + abs(change) + (montant if fiscalite.est_crypto(e["ticker"]) else 0.0))
+
+
 def _appliquer_une(c: dict, e: dict) -> None:
     q_poche = poche(c, e.get("enveloppe"))
     montant, frais, q = _f(e["montant_eur"]), _f(e["frais_eur"]), _f(e["quantite"])
+    if q_poche is c:
+        _suivre_dollars(c, e, montant)
     pos = q_poche["positions"].setdefault(e["ticker"], {"quantite": 0.0, "investi": 0.0, "cout": 0.0})
     pos.setdefault("cout", pos["investi"])
     if e["operation"] == "Achat":

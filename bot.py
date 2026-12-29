@@ -81,6 +81,7 @@ CHAMPS_ORDRES = [
 CHAMPS_EXECUTIONS = [
     "date_heure", "ordre_id", "profil", "operation", "ticker", "quantite",
     "cours_eur", "montant_eur", "frais_eur", "raison", "enveloppe",
+    "change_eur",  # euros changés pour cet ordre : + en dollars, − en euros ; leurs frais sont dans frais_eur
 ]
 CHAMPS_PRIX = ["ticker", "cours_eur", "devise", "cours_brut", "cloture_veille_eur", "variation_pct", "maj"]
 CHAMPS_ALERTES = ["date_heure", "ticker", "variation_pct", "cours_eur", "message"]
@@ -505,6 +506,15 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], tarif,
     """
     executions = []
     aujourd_hui = maintenant.date()
+
+    def couts(o: dict, operation: str, montant: float, enveloppe: str, taxe: float) -> tuple[float, float]:
+        """(frais tout compris, euros changés)"""
+        t = o["ticker"].strip()
+        frais, change, en_plus = fiscalite.cout_ordre(montant, tarif, enveloppe, taxe, t), 0.0, 0.0
+        if comptes and o["profil"] in comptes:
+            change, en_plus = compta.changer(comptes[o["profil"]], operation, t, montant, frais, enveloppe, aujourd_hui.isoformat()[:7], tarif)
+        return round(frais + en_plus, 2), round(change, 2)
+
     for o in ordres:
         if o.get("statut", "").strip() != "ouvert":
             continue
@@ -539,7 +549,7 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], tarif,
             if 1e-9 < abs(detenu - quantite) <= 1e-6:
                 quantite = detenu  # après une division, la ligne a plus de 6 décimales : tout vendre, sans laisser de miette
         montant = round(quantite * prix, 2)
-        frais = round(fiscalite.cout_ordre(montant, tarif, enveloppe, taxe), 2)
+        frais, change = couts(o, operation, montant, enveloppe, taxe)
         if comptes is not None:
             erreur = compta.verifier_ordre(comptes, o["profil"], operation, o["ticker"].strip(),
                                            quantite, montant + frais, enveloppe)
@@ -549,11 +559,13 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], tarif,
                 continue  # l'argent viendra d'une vente qui attend l'ouverture d'une autre Bourse
             if erreur == "erreur_liquidite" and type_ordre == "ACHAT_MARCHE" and montant_vise and str(o.get("raison", "")).startswith("bot :"):
                 # les ventes ont rapporté un peu moins que prévu : l'algo achète avec ce qui reste (un centime de marge pour les arrondis)
-                reste = fiscalite.achat_possible(compta.poche(comptes[o["profil"]], enveloppe)["liquidite"] - 0.01, tarif, enveloppe, taxe)
+                libre = compta.poche(comptes[o["profil"]], enveloppe)["liquidite"] - 0.01
+                en_plus = frais - fiscalite.cout_ordre(montant, tarif, enveloppe, taxe, o["ticker"].strip())  # le change, au plus
+                reste = fiscalite.achat_possible(libre - max(0.0, en_plus), tarif, enveloppe, taxe, o["ticker"].strip())
                 if reste >= MIN_PEA:
                     quantite = int(reste / prix * 1e6) / 1e6
                     montant = round(quantite * prix, 2)
-                    frais = round(fiscalite.cout_ordre(montant, tarif, enveloppe, taxe), 2)
+                    frais, change = couts(o, operation, montant, enveloppe, taxe)
                     erreur = compta.verifier_ordre(comptes, o["profil"], operation, o["ticker"].strip(), quantite, montant + frais, enveloppe)
             if erreur:
                 o["statut"] = erreur
@@ -570,6 +582,7 @@ def traiter_ordres(ordres: list[dict], cours: dict[str, dict], tarif,
             "frais_eur": frais,
             "raison": o.get("raison", ""),
             "enveloppe": enveloppe,
+            "change_eur": change,
         })
         if comptes is not None:
             compta.appliquer(comptes, executions[-1])

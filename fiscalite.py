@@ -58,32 +58,62 @@ def taxe_pct(ticker: str, jour) -> float:
 
 class Tarif(NamedTuple):
     """Ce que prend le courtier à chaque ordre, achat ou vente : `fixe_eur` en compte-titres ; en PEA, la même somme mais au plus
-    `pea_max_pct` % de l'ordre. `en_plus_pct` : % ajouté partout (glissement de prix du labo)."""
+    `pea_max_pct` % de l'ordre. `en_plus_pct` : % ajouté partout (glissement de prix du labo). `change_pct` : sur ce qui est changé
+    au-delà de CHANGE_LIBRE_EUR par mois. `crypto_pct` : à la place du fixe pour une cryptomonnaie, avec un minimum (CRYPTO_MIN)."""
     fixe_eur: float
     pea_max_pct: float
     en_plus_pct: float = 0.0
+    change_pct: float = 0.0
+    crypto_pct: float = 0.0
 
 
 # 1 € par ordre en compte-titres (Revolut) : https://help.revolut.com/fr-FR/help/wealth/stocks/trading-stocks/trading-fees/
 # PEA : 0,5 % au plus pour un ordre en ligne (décret 2020-95). Vérifiés le 29/12/2026, https://www.amf-france.org/fr/actualites-publications/
 # actualites/plafonnement-des-frais-pour-le-pea-que-faut-il-retenir
-# shortcut: le change (1 % au-delà de 1 000 € par mois chez Revolut) n'est pas compté, à ajouter si les versements le dépassent.
-TARIF = Tarif(1.0, 0.5)
+# Change, formule Standard en France : 1 % au-delà de 1 000 € par mois, crypto comprise (tarifs du 19/12/2026, archivés par MoneyVox :
+# https://www.moneyvox.fr/tarif-bancaire/revolut/pdf/tarifs-decembre-2026-b.pdf). Le supplément du week-end ne joue pas :
+# une action s'achète Bourse ouverte, une crypto se paie en euros.
+# Crypto : 1,49 %, avec un minimum sous 200 € (barème officiel d'octobre 2026) :
+# https://cdn.revolut.com/terms_and_conditions/pdf/personal_fees_exchanging_cryptocurrencies_2636198c_1.0.7_1792410083_en.pdf
+# shortcut: les centimes des autorités américaines (0,01 à 0,02 $ par vente) et l'écart de prix de Revolut ne sont pas comptés.
+TARIF = Tarif(1.0, 0.5, change_pct=1.0, crypto_pct=1.49)
+CHANGE_LIBRE_EUR = 1000.0
+CRYPTO_MIN = ((5, 0.99), (25, 1.49), (100, 1.99), (150, 2.49), (float("inf"), 2.99))  # (jusqu'à ce montant, minimum)
+
+
+def est_crypto(ticker: str) -> bool:
+    return ticker.endswith("-EUR")
+
+
+def en_dollars(ticker: str) -> bool:
+    """New York n'a pas de suffixe chez Yahoo ; les Bourses suivies en Europe cotent en euros."""
+    return bool(ticker) and "." not in ticker and not est_crypto(ticker)
 
 
 def _tarif(t) -> Tarif:
     return t if isinstance(t, Tarif) else Tarif(0.0, 0.0, t)  # un nombre : tout en %, le modèle d'avant le 29/12/2026
 
 
-def cout_ordre(montant: float, tarif, enveloppe: str = "CTO", taxe: float = 0.0) -> float:
-    """En euros, ce qu'un ordre coûte en plus de son montant (`taxe` en %, pour un achat). Le fixe ne dépasse jamais l'ordre."""
+def cout_ordre(montant: float, tarif, enveloppe: str = "CTO", taxe: float = 0.0, ticker: str = "") -> float:
+    """En euros, ce qu'un ordre coûte en plus de son montant (`taxe` en %, pour un achat), change à part. Le fixe ne dépasse jamais l'ordre."""
     t = _tarif(tarif)
-    return min(t.fixe_eur, montant * (t.pea_max_pct / 100 if enveloppe == "PEA" else 1)) + montant * (t.en_plus_pct + taxe) / 100
+    if t.crypto_pct and est_crypto(ticker):
+        fixe = max(min(montant, next(f for haut, f in CRYPTO_MIN if montant < haut)), montant * t.crypto_pct / 100)
+    else:
+        fixe = min(t.fixe_eur, montant * (t.pea_max_pct / 100 if enveloppe == "PEA" else 1))
+    return fixe + montant * (t.en_plus_pct + taxe) / 100
 
 
-def achat_possible(budget: float, tarif, enveloppe: str = "CTO", taxe: float = 0.0) -> float:
-    """Le plus gros achat qui tient dans `budget`, coût compris (l'inverse de cout_ordre)."""
+def frais_change(montant: float, deja: float, tarif) -> float:
+    """Le change de `montant` euros quand `deja` euros ont été changés ce mois-ci."""
+    return min(montant, max(0.0, deja + montant - CHANGE_LIBRE_EUR)) * _tarif(tarif).change_pct / 100
+
+
+def achat_possible(budget: float, tarif, enveloppe: str = "CTO", taxe: float = 0.0, ticker: str = "") -> float:
+    """Le plus gros achat qui tient dans `budget`, coût compris (l'inverse de cout_ordre ; à quelques centimes près pour une crypto)."""
     t = _tarif(tarif)
+    if t.crypto_pct and est_crypto(ticker):
+        return max(0.0, budget - cout_ordre(budget, tarif, enveloppe, taxe, ticker))
     pct = 1 + (t.en_plus_pct + taxe) / 100
     return max(0.0, (budget - t.fixe_eur) / pct, budget / (pct + t.pea_max_pct / 100) if enveloppe == "PEA" else 0.0)
 
