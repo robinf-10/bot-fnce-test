@@ -654,7 +654,8 @@ SYSTEME_EQUIPE = SYSTEME_OUTILS.replace(LECTEUR, DELEGUER)
 def options_outils(racine: Path, enquete: str = "", equipe: bool = False) -> list[str]:
     """Outils en lecture seule : recherche web, pages des SITES, et le serveur MCP de bourse. Ni terminal ni écriture."""
     mcp = {"mcpServers": {"bourse": {"command": sys.executable, "args": [str(racine / "outils_mcp.py")],
-                                 "env": {"BOT_ENQUETE": enquete, "BOT_PROFIL": os.environ.get("BOT_PROFIL", "")}}}}
+                                 "env": {"BOT_ENQUETE": enquete, "BOT_PROFIL": os.environ.get("BOT_PROFIL", ""),
+                                         **{k: v for k, v in os.environ.items() if k == "BOT_DONNEES"}}}}}
     return ["--tools", "WebSearch,WebFetch,Agent", "--mcp-config", json.dumps(mcp), "--agents", json.dumps(ENQUETEUR if equipe else AGENTS),
             "--allowedTools", "WebSearch", *[f"WebFetch(domain:{h})" for d in SITES for h in (d, f"www.{d}")],
             "mcp__bourse__societe", "mcp__bourse__filtre", "mcp__bourse__actualites", "Agent"]

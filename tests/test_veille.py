@@ -52,6 +52,7 @@ class TestVeille(unittest.TestCase):
 
     def test_action_us(self):
         self.assertTrue(veille.est_action_us("MSFT"))
+        self.assertTrue(veille.est_action_us("BRK-B"))
         self.assertFalse(veille.est_action_us("DCAM.PA"))
         self.assertFalse(veille.est_action_us("BTC-EUR"))
 

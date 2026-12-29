@@ -1,6 +1,8 @@
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +36,10 @@ class TestOutilsMcp(unittest.TestCase):
             self.assertEqual(sorted(outils_mcp.mesures_du_jour(["A", "B"])), ["A", "B"])
             self.assertEqual(outils_mcp.mesures_du_jour(["B"])["B"]["seances"], 30)
             self.assertEqual([c.args[0] for c in dl.call_args_list], [["A", "B"], ["B"]])
+            f = Path(t) / "logs" / "filtre.json"
+            os.utime(f, (time.time() - 3000,) * 2)
+            outils_mcp.mesures_du_jour(["A"])
+            self.assertGreater(time.time() - f.stat().st_mtime, 2900)  # relire ne rajeunit pas le fichier : il expire bien au bout d'une heure
 
     def test_filtre(self):
         lignes = {"A": {"perf_1m": -25, "perf_12m": 5, "volatilite": 30, "sous_plus_haut": 30},
@@ -74,6 +80,8 @@ class TestOutilsMcp(unittest.TestCase):
                 self.assertIn("Alpha wins", outils_mcp.actualites("aaa"))
                 self.assertIn("Beta hit", outils_mcp.actualites("Beta"))
                 self.assertIn("Aucun titre", outils_mcp.actualites("tariffs"))
+                self.assertEqual(outils_mcp.actualites("by").count("\n- "), 1)  # deux lettres : le mot entier (« AI »)
+                self.assertIn("Aucun titre", outils_mcp.actualites("hi"))  # pas un morceau de « chip »
                 bot.ecrire_actus_marche(set(), datetime(2026, 12, 22, 22, tzinfo=timezone.utc), lambda t: 1 / 0)
                 self.assertTrue((bot.ACTUS / "_tous.json").exists())  # Yahoo en panne : on garde la veille
             finally:

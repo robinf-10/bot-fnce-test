@@ -262,4 +262,4 @@ def candidats(cotes: list[dict], ciks: dict[str, int], maintenant: datetime, lir
 
 
 def est_action_us(ticker: str) -> bool:
-    return "." not in ticker and "-" not in ticker
+    return "." not in ticker and not ticker.endswith(("-EUR", "-USD"))  # BRK-B est une action, BTC-EUR non

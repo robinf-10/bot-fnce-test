@@ -15,6 +15,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timezone
@@ -110,10 +111,11 @@ def actualites(recherche: str) -> str:
     except (OSError, ValueError, KeyError):
         noms = {}
     vus, res = set(), []
+    dedans = re.compile(rf"\b{re.escape(mot)}\b" if len(mot) == 2 else re.escape(mot) if len(mot) > 2 else r"(?!)")  # « AI » : le mot entier
     for t, l in lignes.items():
         cible = t.lower() == mot or (len(mot) > 2 and noms.get(t, "").lower().startswith(mot))
         for x in l:
-            if x not in vus and (cible or (len(mot) > 2 and mot in x.split(" <")[0].lower())):
+            if x not in vus and (cible or dedans.search(x.split(" <")[0].lower())):
                 vus.add(x)
                 res.append((cible, x[2:12], f"- {t} · {x[2:]}"))
     if not res:
@@ -209,8 +211,9 @@ def mesures_du_jour(tickers: list[str]) -> dict[str, dict]:
         px, div = df["Close"], df["Dividends"] if "Dividends" in df else {}
         neuves = {t: m for t in manque if t in px and t in div and (m := mesures(px[t], div[t].fillna(0)))}
         garde |= {t: {k: v if isinstance(v, int) else float(v) for k, v in m.items()} for t, m in neuves.items()}
-    f.parent.mkdir(exist_ok=True)
-    f.write_text(json.dumps(garde), encoding="utf-8")
+        if neuves:  # réécrire sans rien de neuf rajeunirait le fichier : l'heure ne passerait jamais
+            f.parent.mkdir(exist_ok=True)
+            f.write_text(json.dumps(garde), encoding="utf-8")
     return {t: garde[t] for t in tickers if t in garde}
 
 
