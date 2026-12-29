@@ -29,6 +29,13 @@ class TestComptes(unittest.TestCase):
         self.assertAlmostEqual(c["1 Passif"]["positions"]["CW8.PA"]["quantite"], 0.25)
         self.assertEqual(c["2 Value"]["liquidite"], 400)  # versement de janvier pas encore arrivé
 
+    def test_total_net_de_l_impot_a_payer(self):
+        """Le jour où l'impôt est prélevé, la valeur du compte ne bouge pas : elle le comptait depuis la vente."""
+        execs = [ex(), ex(op="Vente", q="0.25", cours="700", montant="175", frais="0.88")]
+        totaux = {compta.lignes_comptes(compta.calculer_comptes(["1 Passif"], VERSEMENTS, execs, j), {"CW8.PA": 700})[0][0]["total_eur"]
+                  for j in (date(2027, 9, 14), date(2027, 9, 15))}
+        self.assertEqual(totaux, {round(372.62 - 7.34 + 175, 2)})
+
     def test_resume_au_cours_du_moment(self):
         c = compta.calculer_comptes(["1 Passif"], VERSEMENTS, [ex()], date(2027, 1, 2))
         resume, positions = compta.lignes_comptes(c, {"CW8.PA": 620})

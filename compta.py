@@ -198,7 +198,7 @@ def appliquer(comptes: dict, execution: dict) -> None:
 
 
 def lignes_comptes(comptes: dict, cours: dict[str, float]) -> tuple[list[dict], list[dict]]:
-    """Lignes de data/comptes.csv et data/positions.csv au cours du moment (total = CTO + PEA)."""
+    """Lignes de data/comptes.csv et data/positions.csv au cours du moment (total = CTO + PEA - impôt encore à payer)."""
     resume, positions = [], []
     for profil, c in comptes.items():
         valeurs = {}
@@ -218,7 +218,8 @@ def lignes_comptes(comptes: dict, cours: dict[str, float]) -> tuple[list[dict], 
             valeurs[env] = (q["liquidite"], valeur_pos)
         liq = valeurs["CTO"][0] + valeurs["PEA"][0]
         valeur_pos = valeurs["CTO"][1] + valeurs["PEA"][1]
-        total = round(liq + valeur_pos, 2)
+        # l'impôt des ventes de l'année sort en septembre suivant : déjà retiré du total, sinon vendre avec un gain paraîtrait gratuit au verdict
+        total = round(liq + valeur_pos - (c.get("impots", 0.0) - c.get("impots_payes", 0.0)), 2)
         resume.append({
             "profil": profil, "verse_eur": round(c["verse"], 2), "liquidite_eur": round(liq, 2),
             "positions_eur": round(valeur_pos, 2), "total_eur": total,

@@ -315,6 +315,34 @@ class TestReveilComplet(unittest.TestCase):
         bot.faire_reveil("2 Value", ["x"], cfg, False, faux_claude)
         self.assertIn("Ton carnet", vu["prompt"])  # relu au réveil suivant
 
+    def test_introduction_en_bourse(self):
+        """Une société hors de la liste passe seulement si le réglage le permet, dossier ouvert, et si Yahoo confirme qu'elle est grande et neuve."""
+        jour, neuve = MAINTENANT.date(), {"quoteType": "EQUITY", "currency": "EUR", "exchange": "PAR", "marketCap": 20e9,
+                                          "firstTradeDateMilliseconds": (MAINTENANT - timedelta(days=30)).timestamp() * 1000}
+        self.assertTrue(bot.introduction_recente("NEUF.PA", jour, 10, neuve))
+        for non in ({"marketCap": 5e9}, {"quoteType": "ETF"}, {"exchange": "PNK"}, {"currency": "GBp"}, {"marketCap": None},
+                    {"firstTradeDateMilliseconds": (MAINTENANT - timedelta(days=400)).timestamp() * 1000}):
+            self.assertFalse(bot.introduction_recente("NEUF.PA", jour, 10, neuve | non), non)
+        self.assertFalse(bot.introduction_recente("NEUF.L", jour, 10, neuve))
+        self.assertFalse(bot.introduction_recente("NEUF.PA", jour, 10, {}))
+
+        vu = {}
+
+        def faux(prompt, types, modele, **kw):
+            if kw["systeme"] == reveil.SYSTEME_CRITIQUE:
+                return {"structured_output": {"objections": [], "non_verifie": ""}, "enquete": ["PASLU"]}
+            vu["prompt"] = prompt
+            return {"structured_output": {"decision": "ordres", "ordres": [ordre_rep(ticker="NEUF.PA"), ordre_rep(ticker="PASLU")]}, "enquete": ["NEUF.PA"]}
+
+        liste = {"titres": {"2 Value": ["AAPL"]}, "depuis": "2026-01-01"}
+        (self.tmp / "univers_direct.json").write_text(json.dumps(liste))
+        for reglage, acceptes in ((0, 0), (10, 1)):
+            cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_econome_semaine="", introductions_min_md=reglage)
+            with mock.patch.object(bot, "DONNEES", self.tmp), mock.patch.object(bot, "introduction_recente", return_value=True) as yahoo:
+                ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, faux)
+            self.assertEqual((ligne["ordres_acceptes"], "Entrées en Bourse" in vu["prompt"]), (acceptes, bool(reglage)))
+            self.assertEqual([c.args[0] for c in yahoo.call_args_list], ["NEUF.PA"] * acceptes)  # PASLU : dossier pas ouvert par l'agent
+
     def test_plafond_lu_dans_la_configuration(self):
         def faux(prompt, types, modele, **kw):
             if kw["systeme"] == reveil.SYSTEME_CRITIQUE:

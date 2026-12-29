@@ -138,6 +138,7 @@ CONFIG_DEFAUT = {
     "conseiller_depuis": "",  # dès ce jour, le conseiller juge le soir les achats des agents ; vide : pas de conseiller
     "pea_depuis": "2027-01-01",  # les versements datés de ce jour ou après vont en partie au PEA
     "part_pea_pct": {},  # {profil: % de chaque versement au PEA} ; un jumeau suit son agent
+    "introductions_min_md": 0,  # un agent peut acheter une société hors de sa liste, en Bourse depuis moins d'un an et valant plus de N milliards ; 0 : non
     "profils": [],
 }
 
@@ -264,7 +265,9 @@ def lire_etat() -> dict:
 
 
 def ecrire_etat(etat: dict) -> None:
-    ETAT.write_text(json.dumps(etat, indent=2), encoding="utf-8")
+    tmp = ETAT.with_suffix(".tmp")  # coupé en pleine écriture, l'ancien état reste lisible
+    tmp.write_text(json.dumps(etat, indent=2), encoding="utf-8")
+    tmp.replace(ETAT)
 
 
 def nombre(texte: str | None) -> float | None:
@@ -603,6 +606,7 @@ def detecter_alertes(cours: dict[str, dict], seuil_pct: float, deja: set[str],
 
 SAUT_ABERRANT = 4  # +300 % en un jour : une erreur de Yahoo, pas un cours ; même seuil que les rejeux
 COUVERTURE_MIN = 0.95
+HORS_COTE = {"PNK", "OQB", "OQX", "OEM", "OTC"}  # marchés de gré à gré américains : une société étrangère ancienne y paraît neuve
 
 
 def une_seule_fois(lire):
@@ -658,6 +662,22 @@ def recuperer_rendements(tickers: list[str]) -> dict[str, float]:
         if len(cours):
             res[t] = float(div[div.index > cours.index[-1] - timedelta(days=365)].sum()) / float(cours.iloc[-1])
     return res
+
+
+def introduction_recente(ticker: str, jour: date, min_md: float, info: dict | None = None) -> bool:
+    """Une vraie société entrée en Bourse depuis moins d'un an, à New York, Paris, Amsterdam ou Francfort, et valant plus de `min_md` milliards."""
+    if not reveil.TICKER_OK.match(ticker) or not ("." not in ticker or ticker.endswith((".PA", ".AS", ".DE"))):
+        return False
+    try:
+        if info is None:
+            import yfinance as yf
+            info = yf.Ticker(ticker).info or {}
+        debut = datetime.fromtimestamp(info["firstTradeDateMilliseconds"] / 1000).date()
+        return (info["quoteType"] == "EQUITY" and info["currency"] in ("USD", "EUR") and info["exchange"] not in HORS_COTE
+                and info["marketCap"] >= min_md * 1e9 and timedelta(0) <= jour - debut <= timedelta(days=365))
+    except Exception as e:  # dans le doute, l'achat est refusé
+        print(f"[introduction] {type(e).__name__}", file=sys.stderr)
+        return False
 
 
 def recuperer_dividendes(tickers: set[str]) -> dict[str, dict[str, float]]:
@@ -942,6 +962,8 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         plafond = {"plafond_pct": cfg["plafond_ligne_pct"].get(profil), "hors_plafond": etf_connus()}
         large = liste_large(jour, agent=True).get(profil, [])
         textes["agent_seul"] = profil not in liste_large(jour)
+        # les grandes sociétés qui entrent en Bourse ne vont pas dans la doctrine des petites sociétés
+        textes["introductions"] = cfg["introductions_min_md"] if large and not textes["agent_seul"] else 0
 
         def dossier(univers: list[str]) -> tuple[str, list[str]]:
             return reveil.construire_prompt(profil, evenements, compte, resume, ordres, cours, lire_csv(NOTES), textes,
@@ -986,6 +1008,9 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 raise RuntimeError("réveils en arrêt (mode ou budget du jour)")
             reponse = demander(prompt)
             if reponse.get("decision") == "ordres" and reponse.get("ordres"):
+                if textes["introductions"]:  # trouvée par l'agent lui-même, dossier ouvert : elle rejoint les titres permis de ce réveil
+                    neufs = {str(o.get("ticker", "")).strip() for o in reponse["ordres"]} & enquete - set(autorises)
+                    autorises += [t for t in sorted(neufs) if introduction_recente(t, jour, textes["introductions"])]
                 vendus = reveil.ventes_recentes(lire_csv(EXECUTIONS), profil, jour)
                 refus = reveil.valider(reponse, profil, compte, ordres, cours, autorises, set(TYPES), jour, maintenant,
                                        vendus, enquete, **plafond)[1]
@@ -1169,6 +1194,9 @@ def git_push(fichiers: list[Path], message: str) -> None:
         return
     git("commit", "--quiet", "-m", message)
     r = git("push", "--quiet")
+    if r.returncode != 0:  # un autre envoi est passé entre-temps : on le reprend et on réessaie une fois
+        git_pull()
+        r = git("push", "--quiet")
     if r.returncode != 0:
         print(f"[git] push : {r.stderr.strip()}", file=sys.stderr)
 
