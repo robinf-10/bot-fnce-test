@@ -51,6 +51,10 @@ class TestAvis(unittest.TestCase):
         o, j, f = self.appliquer(avis(choix="reduit", part_gardee_pct=5))
         self.assertEqual((o[0]["statut"], f[0]["montant_eur"], j[0]["part_gardee_pct"]), ("bloque", 100, 0))
 
+    def test_l_agent_sait_qu_un_reste_trop_petit_est_retenu(self):
+        t = mixte.construire_prompt(M, [propose()], {"liquidite": 0, "positions": {}}, {}, COURS, {}, MAINTENANT, 100)
+        self.assertIn("Un ordre réduit à moins de 100 € est trop petit pour partir : il est retenu en entier, 30 jours.", t)
+
     def test_vente_en_quantite(self):
         o, j, f = self.appliquer(avis(choix="reporte"), ordres=[propose(type="VENTE_MARCHE", montant_eur="", quantite=3)])
         self.assertEqual((f[0]["quantite"], f[0]["expire_le"], j[0]["montant_eur"]), (3, "2027-01-11", 150))
@@ -158,11 +162,12 @@ class TestCircuit(unittest.TestCase):
         c = json.loads(bot.CONFIG.read_text()) | {"depart_officiel": "2027-01-04", "mixte_depuis": "2027-01-04", "heure_demarrage": "09:30",
                                                   "heure_bilan": "21:30"}
         bot.CONFIG.write_text(json.dumps(c))
-        with mock.patch.object(bot, "ecrire_actus", lambda *a: None):
+        with mock.patch.object(bot, "ecrire_actus", lambda *a: None), mock.patch.object(bot, "recuperer_dividendes", lambda *a: {}):  # sans réseau
             self.jouer(date(2026, 12, 21), 3, lambda p: [])
             essai = bot.EXECUTIONS.read_bytes()
             self.assertTrue(bot.lire_csv(bot.EXECUTIONS))
             self.assertTrue(bot.lire_csv(bot.HISTO_COMPTES))
+            bot.ecrire_etat(bot.lire_etat() | {"rendez_vous": {"2 Value": {"date": "2027-01-04", "raison": "fixé pendant l'essai"}}})
             self.quand = datetime(2027, 1, 4, 0, 5, tzinfo=PARIS)
             bot.passage(bot.lire_config(), False)
             self.assertEqual({(r["profil"], r["verse_eur"], r["positions_eur"]) for r in bot.lire_csv(bot.COMPTES)},

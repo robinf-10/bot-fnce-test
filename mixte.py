@@ -95,7 +95,7 @@ def en_attente(ordres: list[dict], depuis: dict[str, str], maintenant: datetime)
 
 
 def construire_prompt(profil: str, proposes: list[dict], compte: dict, resume: dict, cours: dict[str, float],
-                      textes: dict[str, str], maintenant: datetime) -> str:
+                      textes: dict[str, str], maintenant: datetime, min_ordre: float) -> str:
     l = [textes.get("fiche", ""), "", f"## Compte au {maintenant:%Y-%m-%d %H:%M}", "",
          f"- Valeur totale : {resume.get('total_eur', '?')} € ; liquidité : {compte['liquidite']:.2f} €"]
     l += [f"- {t} : {p['quantite'] * cours.get(t, 0):.2f} €" for t, p in sorted(compte["positions"].items())]
@@ -111,6 +111,7 @@ def construire_prompt(profil: str, proposes: list[dict], compte: dict, resume: d
         "savoir. S'il n'y a rien de tel : confirme, motif aucun.",
         f"Freiner : reduit (part_gardee_pct entre 1 et 99), reporte (l'algorithme pourra reproposer dans {JOURS_REPORT} jours) ou "
         f"bloque ({JOURS_BLOCAGE} jours).",
+        f"Un ordre réduit à moins de {min_ordre:.0f} € est trop petit pour partir : il est retenu en entier, {JOURS_BLOCAGE} jours.",
         f"Un frein n'est accepté qu'avec un motif de la liste, un fait précis, sa date (date_fait, AAAA-MM-JJ, à moins de {FRAICHEUR} "
         "jours d'aujourd'hui, dans le passé ou à venir) et sa source (lien, ou nom du dossier). Sinon l'ordre passe tel quel.",
         "Chaque frein sera comparé, 30 jours plus tard, à ce que l'ordre aurait donné, puis à des freins tirés au hasard.",

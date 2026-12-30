@@ -23,7 +23,7 @@ from pathlib import Path
 
 ENQUETE = os.environ.get("BOT_ENQUETE")
 PAUSE_YAHOO = 5  # secondes avant de redemander ce que Yahoo a refusé
-APPELS_MAX = 12  # par réveil : quelques titres comparés, pas une exploration
+APPELS_MAX = 24  # par réveil, enquêteurs compris : le dossier de chaque achat (8 au plus) et de quoi comparer, pas une exploration
 DONNEES = Path(os.environ.get("BOT_DONNEES", Path(__file__).resolve().parent)).expanduser()
 
 OUTILS = [

@@ -25,11 +25,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from textwrap import shorten
 
+import calendrier
 import compta
 import fiscalite
 
 TICKER_OK = re.compile(r"^[A-Z0-9][A-Z0-9.\-=^]{0,19}$")
-MAX_ORDRES = 3
+MAX_ORDRES = 8  # placer un versement en une fois : un ETF, six lignes (autant que l'algo) et le PEA
 TOLERANCE_PLAFOND = 0.005  # un demi-point du compte : les cours bougent entre la décision et le contrôle
 JOURS_SANS_RACHAT = 7  # calendaires (5 jours ouvrés) : pas de vente le matin et rachat le soir
 MODES = ("complet", "econome", "arret")
@@ -38,6 +39,8 @@ DEMARRAGE = ("Démarrage de la mesure : tu es comparé à ton bot jumeau jusqu'e
              "liquidité selon ta doctrine (ou garde-la, si ta doctrine le justifie).")
 VERSEMENT = "Versement"
 REPORTE = "Reporté du"  # réveil bloqué par la limite de l'abonnement Claude
+RENDEZ_VOUS = "Rendez-vous"
+JOURS_RENDEZ_VOUS = 100  # au plus : les prochains résultats d'une société y tiennent toujours
 # Lecture de pages limitée à ces sites : une page piégée ne peut pas faire sortir les données ailleurs
 SITES = ("finance.yahoo.com", "sec.gov", "ecb.europa.eu", "federalreserve.gov", "marketwatch.com", "cnbc.com",
          "reuters.com", "lesechos.fr", "boursorama.com", "zonebourse.com", "investing.com", "wikipedia.org",
@@ -73,7 +76,7 @@ SYSTEME_CRITIQUE = (
 SCHEMA_CRITIQUE = {
     "type": "object", "additionalProperties": False, "required": ["objections", "non_verifie"],
     "properties": {
-        "objections": {"type": "array", "maxItems": 5, "items": {
+        "objections": {"type": "array", "maxItems": MAX_ORDRES, "items": {
             "type": "object", "additionalProperties": False, "required": ["ticker", "sujet", "gravite", "objection", "preuve"],
             "properties": {"ticker": {"type": "string"},
                            "sujet": {"enum": ["doctrine", "fait", "risque", "cout", "prevision", "moment"]},
@@ -105,10 +108,12 @@ def schema(types: list[str], correction: bool = False) -> dict:
                  "raison": {"type": "string"}, "prevision_3m_pct": {"type": ["number", "null"]},
                  "bas_pct": {"type": ["number", "null"]}, "haut_pct": {"type": ["number", "null"]}}}
     s = {"type": "object", "additionalProperties": False,
-         "required": ["decision", "explication", "ordres", "lecon", "carnet", "reflexion"],
+         "required": ["decision", "explication", "ordres", "lecon", "carnet", "rendez_vous", "reflexion"],
          "properties": {"decision": {"enum": ["rien", "ordres"]}, "explication": {"type": "string"}, "reflexion": REFLEXION,
                         "ordres": {"type": "array", "items": ordre, "maxItems": MAX_ORDRES},
-                        "lecon": {"type": "string"}, "carnet": {"type": "string"}}}
+                        "lecon": {"type": "string"}, "carnet": {"type": "string"},
+                        "rendez_vous": {"type": "object", "additionalProperties": False, "required": ["date", "raison"],
+                                        "properties": {"date": {"type": ["string", "null"]}, "raison": {"type": "string"}}}}}
     if correction:
         s["required"].append("reponses")
         s["properties"]["reponses"] = {"type": "array", "items": {
@@ -183,8 +188,8 @@ def choisir(executions: list[dict], alertes: list[dict], ordres: list[dict], com
 
 def a_reporter(evenement: str) -> bool:
     """Le réveil de départ et celui du versement ne se perdent pas : l'algo, lui, investit toujours son argent.
-    Un réveil que la limite Claude a empêché non plus : l'agent n'a rien pu décider."""
-    return evenement == DEMARRAGE or evenement.startswith((VERSEMENT, REPORTE))
+    Le rendez-vous de l'agent et un réveil que la limite Claude a empêché non plus : l'agent n'a rien pu décider."""
+    return evenement == DEMARRAGE or evenement.startswith((VERSEMENT, RENDEZ_VOUS, REPORTE))
 
 
 def prochain(file: dict[str, list[str]], journal: dict, maintenant: datetime, cfg: dict) -> str | None:
@@ -261,6 +266,33 @@ def _n(x) -> float | None:
         return None
 
 
+def prochains_reveils(versements: list[dict], rdv: dict | None, seuil_pct: float, candidats: bool, jour: date) -> str:
+    """Ce qui réveillera l'agent ensuite. Sans le savoir, il gardait de l'argent pour une occasion que rien ne lui aurait signalée."""
+    l, suivant = ["## Tes prochains réveils", ""], min((v for v in versements if v["date"] > jour.isoformat()), key=lambda v: v["date"], default=None)
+    if suivant:
+        ouvert = next(j for n in range(10) if calendrier.seances(j := date.fromisoformat(suivant["date"]) + timedelta(days=n)))
+        l.append(f"- Prévu : le {ouvert}, pour placer le versement de {_n(suivant['montant_eur']):g} € du {suivant['date']}.")
+    return "\n".join(l + [
+        f"- Avant, seulement si : un titre que tu détiens, ou visé par un de tes ordres ouverts, bouge d'au moins {seuil_pct:g} % en un jour ; un de tes "
+        "ordres à seuil ou un stop s'exécute ; " + ("une petite société en forte hausse a publié une annonce officielle (candidats du soir) ; " if candidats else "")
+        + "ton rendez-vous arrive.",
+        "- Ton rendez-vous : " + (f"le {rdv['date']}, {rdv['raison']}" if rdv else "aucun") + ".",
+        "- Rien d'autre ne te préviendra : ni un repli plus petit, ni des résultats, ni une date notée dans ton carnet. En attendant, la liquidité ne "
+        "rapporte rien. Pour acheter plus bas, pose dès maintenant un ACHAT_LIMITE."])
+
+
+def rendez_vous(reponse: dict, jour: date) -> dict | None:
+    """Le rendez-vous demandé par l'agent ; None s'il n'en veut pas, ou si la date est passée, trop lointaine ou illisible."""
+    r = reponse.get("rendez_vous") or {}
+    try:
+        d = date.fromisoformat(r.get("date") or "")
+    except ValueError:
+        return None
+    if not jour < d <= jour + timedelta(days=JOURS_RENDEZ_VOUS):
+        return None
+    return {"date": d.isoformat(), "raison": shorten(str(r.get("raison", "")), 200, placeholder=" …")}
+
+
 def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: dict, ordres: list[dict],
                       cours: dict[str, float], notes: list[dict], textes: dict[str, str],
                       maintenant: datetime, univers: list[str] = (), large: list[str] = (), min_cto: float = 0) -> tuple[str, list[str]]:
@@ -307,6 +339,8 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
     for t in tickers:
         if textes.get(f"actus/{t}"):
             l += ["", textes[f"actus/{t}"]]
+    if textes.get("reveils"):
+        l += ["", textes["reveils"]]
     l += ["", "## Consigne", "",
           "Ton but : le plus fort gain **net de frais et d'impôts**, sans trahir ta doctrine. Tu es noté contre "
           "la Référence (ETF monde en PEA, qui ne paie aucun impôt en route). Ne rien faire est une décision valable.",
@@ -321,7 +355,9 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
                 if jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS else "")] if large else []),
           "enveloppe : CTO ou PEA. Chaque poche a sa liquidité, et l'argent ne passe pas de l'une à l'autre. "
           "Au PEA, seulement les titres éligibles ; y vendre ne coûte aucun impôt : places-y de préférence ce que "
-          "tu risques de vendre avec un gain. Une vente vise la poche où tu détiens le titre.",
+          "tu risques de vendre avec un gain. Une vente vise la poche où tu détiens le titre."
+          + (f" L'ETF monde ({textes['monde']}) t'est toujours permis au PEA, et seulement là, sans dossier à ouvrir ni plafond ; ton algo jumeau y met tout "
+             "son PEA. Ce choix ne compte pas dans tes décisions notées." if textes.get("monde") else ""),
           "Types : ACHAT_LIMITE (cours ≤ seuil), ACHAT_STOP (cours ≥ seuil), VENTE_LIMITE (cours ≥ seuil), "
           "STOP_LOSS (cours ≤ seuil), ACHAT_MARCHE / VENTE_MARCHE (seuil null). "
           "Un ordre passe seulement quand la Bourse du titre est ouverte (Europe 9h-17h30, États-Unis 15h30-22h, "
@@ -348,6 +384,9 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "lecon : une phrase sur ce que cet événement t'apprend (ou chaîne vide).",
           "carnet : ce que tu veux retrouver au prochain réveil (dates clés, raisons d'un achat, erreur à éviter), "
           "2 lignes au plus, ou chaîne vide.",
+          f"rendez_vous : une date précise (AAAA-MM-JJ, dans les {JOURS_RENDEZ_VOUS} jours) où tu veux être réveillé, car elle peut changer une décision, et sa raison. "
+          "Un seul à la fois : un nouveau remplace l'ancien, date null le garde. Le réveil a lieu vers 9 h, heure de Paris : pour des résultats, choisis "
+          "le lendemain de leur publication.",
           "reflexion : une phrase simple par champ, même si tu ne fais rien. declencheur : ce qui compte dans ce réveil. faits : "
           "les 5 faits au plus qui ont pesé, chacun avec sa source (dossier, SEC, page lue). option_ecartee : l'autre choix "
           "sérieux et pourquoi tu l'écartes. changerait_avis : le fait précis qui te ferait changer d'avis.",
@@ -361,7 +400,7 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
             l += ["", "Entrées en Bourse : quand tu cherches une idée d'achat, regarde aussi dans les nouvelles et sur le web les sociétés entrées en Bourse "
                       f"depuis moins d'un an, ou sur le point d'y entrer. Celles qui valent plus de {textes['introductions']:g} milliards et cotent à New York, "
                       "Paris, Amsterdam ou Francfort sont achetables même hors de ta liste, dossier ouvert avec `societe`. Peu de passé : juge les comptes, "
-                      "le prix payé et ta doctrine, pas le bruit. Une entrée annoncée mais pas encore faite : note sa date dans ton carnet."]
+                      "le prix payé et ta doctrine, pas le bruit. Une entrée annoncée mais pas encore faite : tu peux en faire ton rendez-vous."]
     else:
         l += ["", "Tu n'as pas d'outils cette fois, donc pas d'enquête possible : tout achat sera refusé. Tu peux garder, "
                   "vendre ou protéger tes positions."]
@@ -392,10 +431,12 @@ def previsions(reponse: dict, acceptes: list[dict]) -> dict:
 def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours: dict[str, float],
             autorises: list[str], types: set[str], jour: date, maintenant: datetime,
             vendus_recemment: set[str] = frozenset(), enquete: set[str] | None = None,
-            plafond_pct: float | None = None, hors_plafond: set[str] = frozenset(), min_cto: float = 0) -> tuple[list[dict], list[str]]:
+            plafond_pct: float | None = None, hors_plafond: set[str] = frozenset(), min_cto: float = 0,
+            monde: str = "") -> tuple[list[dict], list[str]]:
     """(ordres acceptés au format data/ordres.csv, motifs de refus). `enquete` : titres dont le dossier a été ouvert.
     `plafond_pct` : part du compte (CTO + PEA) qu'un achat ne peut pas faire dépasser à une ligne, sauf `hors_plafond` (ETF).
-    `min_cto` : le plus petit achat permis en compte-titres, où chaque ordre coûte 1 €."""
+    `min_cto` : le plus petit achat permis en compte-titres, où chaque ordre coûte 1 €.
+    `monde` : l'ETF monde, permis au PEA seulement, sans dossier à ouvrir : rien à enquêter, l'algo l'y achète aussi."""
     acceptes, refus = [], []
     libres = {env: compta.poche(compte, env)["liquidite"] - achats_reserves(profil, ordres, cours, env, jour)
               for env in ("CTO", "PEA")}
@@ -422,9 +463,11 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
             motif = "seuil manquant"
         if motif is None and typ.startswith("ACHAT") and env == "PEA" and not fiscalite.eligible_pea(t):
             motif = f"{t} n'est pas éligible au PEA"
+        if motif is None and typ.startswith("ACHAT") and env != "PEA" and t == monde:
+            motif = f"{t} est permis au PEA seulement"
         if motif is None and typ.startswith("ACHAT") and t in vendus_recemment:
             motif = f"{t} vendu il y a moins de {JOURS_SANS_RACHAT} jours"
-        if motif is None and typ.startswith("ACHAT") and enquete is not None and t not in enquete:
+        if motif is None and typ.startswith("ACHAT") and enquete is not None and t not in enquete and t != monde:
             motif = f"achat sans enquête (dossier `societe` de {t} pas ouvert)"
         if motif is None and typ.startswith("ACHAT"):
             cout = _tout_compris(_montant(o, cours), t, env, jour)
@@ -648,7 +691,7 @@ AGENTS = {"lecteur": {
 
 # Version « équipe » (essai du 24/12/2026 : moins de fautes que l'agent seul) : l'agent décide, un enquêteur par société rend des faits, sans avis d'achat.
 ENQUETEUR = {"enqueteur": {
-    "description": "Enquête sur UNE société et rend une fiche de faits datés avec leurs sources. En lancer un par société, en même temps, 3 au plus.",
+    "description": "Enquête sur UNE société et rend une fiche de faits datés avec leurs sources. En lancer un par société, en même temps, 5 au plus.",
     "prompt": "Tu enquêtes sur une seule société pour un portefeuille FICTIF d'entraînement. Ouvre d'abord son dossier avec `societe`, puis cherche ses titres du soir "
               "avec `actualites`, et sur le web ce qui a changé depuis 30 jours ou arrive bientôt (résultats, prévisions de la société, procès, rachat, concurrent). "
               "Contrôle à une deuxième source tout fait qui changerait la décision. Rends 12 lignes au plus : d'abord les 2 faits qui comptent le plus, puis les comptes "
@@ -658,7 +701,7 @@ ENQUETEUR = {"enqueteur": {
     "tools": ["mcp__bourse__societe", "mcp__bourse__actualites", "WebSearch", "WebFetch"], "model": "claude-sonnet-5-6", "effort": "medium"}}
 LECTEUR = ("Pour lire des pages ou chercher sur le web, confie la lecture au sous-agent `lecteur` (outil Agent), "
            "qui te rend un résumé : garde ton propre raisonnement pour la décision. ")
-DELEGUER = ("Choisis d'abord avec `filtre` et le message les sociétés sérieuses, 3 au plus, puis lance en même temps un sous-agent `enqueteur` (outil Agent) par société, en "
+DELEGUER = ("Choisis d'abord avec `filtre` et le message les sociétés sérieuses, 5 au plus, puis lance en même temps un sous-agent `enqueteur` (outil Agent) par société, en "
             "lui donnant son ticker, ta doctrine en une phrase et la question précise à trancher. Il ouvre le dossier à ta place : ne refais pas son travail. Compare "
             "ensuite leurs faits et décide seul. Aucun enquêteur si tu n'envisages aucun achat ; un ETF n'en demande pas, ouvre toi-même son dossier. ")
 SYSTEME_EQUIPE = SYSTEME_OUTILS.replace(LECTEUR, DELEGUER)
@@ -709,7 +752,7 @@ def fiches_des_enqueteurs(evenements: list[dict]) -> list[dict]:
 
     fiches: dict[str, dict] = {}
     for e in evenements:
-        contenu = (e.get("message") or {}).get("content")
+        contenu = e["message"].get("content") if isinstance(e.get("message"), dict) else None  # un refus de page y met une phrase
         for c in contenu if isinstance(contenu, list) else []:
             parent = e.get("parent_tool_use_id")
             if c.get("type") == "tool_use" and not parent and c["input"].get("subagent_type") == "enqueteur":

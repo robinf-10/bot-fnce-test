@@ -11,6 +11,7 @@ RACINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RACINE))
 import bot  # noqa: E402
 import mixte  # noqa: E402
+import outils_mcp  # noqa: E402
 import reveil  # noqa: E402
 
 MAINTENANT = datetime(2026, 12, 21, 15, 0)
@@ -96,6 +97,7 @@ class TestAppel(unittest.TestCase):
                 ev("assistant", [{"type": "tool_use", "id": "b", "name": "Agent", "input": {"subagent_type": "enqueteur", "prompt": "PG : dette ?"}}], 2),
                 ev("assistant", [{"type": "tool_use", "id": "x", "name": "mcp__bourse__societe", "input": {"ticker": "KO"}}], 3, "a"),
                 ev("user", [{"type": "tool_result", "tool_use_id": "x", "content": "dossier"}], 4, "a"),
+                {"type": "system", "subtype": "permission_denied", "message": "page hors de la liste"},  # un refus perdait toutes les fiches (30/12)
                 ev("user", [{"type": "tool_result", "tool_use_id": "a", "content": "avec l'emballage"}], 9,
                    tool_use_result={"content": [{"type": "text", "text": "payé\u2028deux fois"}]}),
                 {"type": "result", "result": "{}", "total_cost_usd": .1}]
@@ -164,6 +166,19 @@ class TestValider(unittest.TestCase):
         self.assertEqual(v(40, ouverts=[ouvert])[0], [])
         self.assertEqual(v(400, ticker="VTV")[1], [])
         self.assertEqual(v(400, plafond=None)[1], [])
+
+    def test_huit_ordres_au_plus(self):
+        """De quoi placer un versement en une fois ; chaque achat demande un dossier, donc la limite des outils suit."""
+        self.assertEqual(len(self.run_v([ordre_rep(montant_eur=40)] * 9)[0]), 8)
+        self.assertGreaterEqual(outils_mcp.APPELS_MAX, 2 * reveil.MAX_ORDRES)
+
+    def test_etf_monde_au_pea_seulement(self):
+        def v(enveloppe):
+            rep = {"decision": "ordres", "ordres": [ordre_rep(ticker="DCAM.PA", type="ACHAT_MARCHE", seuil_eur=None, montant_eur=99, enveloppe=enveloppe)]}
+            return reveil.valider(rep, "2 Value", dict(compte(), pea={"liquidite": 100.0, "positions": {}}), [], {"DCAM.PA": 6.0}, ["DCAM.PA"], TYPES,
+                                  date(2026, 12, 21), MAINTENANT, enquete=set(), monde="DCAM.PA")
+        self.assertEqual(v("PEA")[1], [])  # sans dossier à ouvrir
+        self.assertIn("au PEA seulement", v("CTO")[1][0])
 
     def test_rien(self):
         self.assertEqual(reveil.valider({"decision": "rien", "ordres": [ordre_rep()]}, "2 Value", compte(), [], {},
@@ -352,6 +367,51 @@ class TestReveilComplet(unittest.TestCase):
             self.assertEqual((ligne["ordres_acceptes"], "Entrées en Bourse" in vu["prompt"]), (acceptes, bool(reglage)))
             self.assertEqual([c.args[0] for c in yahoo.call_args_list], ["NEUF.PA"] * acceptes)  # PASLU : dossier pas ouvert par l'agent
 
+    def test_etf_monde_permis_a_chaque_agent(self):
+        """Il n'est dans aucune écurie d'agent : sans cette règle, le PEA de Small caps n'aurait rien à acheter."""
+        vu = {}
+
+        def faux(prompt, types, modele, **kw):
+            if kw["systeme"] == reveil.SYSTEME_CRITIQUE:
+                return {"structured_output": {"objections": [], "non_verifie": ""}}
+            vu["prompt"] = prompt
+            return {"structured_output": {"decision": "ordres", "ordres": [ordre_rep(ticker="DCAM.PA", type="ACHAT_MARCHE", seuil_eur=None, montant_eur=99,
+                                                                                    enveloppe="PEA")]}, "enquete": []}
+        (self.tmp / "data" / "prix.csv").write_text("ticker,cours_eur\nDCAM.PA,6\n")
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_econome_semaine="", pea_depuis="2026-12-01", part_pea_pct={"2 Value": 25},
+                   plafond_ligne_pct={"2 Value": 15})
+        ligne = bot.faire_reveil("2 Value", ["x"], cfg, False, faux)
+        self.assertEqual((ligne["ordres_acceptes"], ligne["ordres_refuses"]), (1, ""))  # 25 % du compte : le plafond par ligne ne le vise pas
+        self.assertIn("L'ETF monde (DCAM.PA)", vu["prompt"])
+
+    def test_rendez_vous_fixe_puis_montre(self):
+        vu, jour = {}, date.today()
+        quand = (jour + timedelta(days=24)).isoformat()
+        cfg = dict(bot.CONFIG_DEFAUT, profils=["2 Value"], reveils_econome_semaine="")
+
+        def reveiller(rdv):
+            def faux(prompt, types, modele, **kw):
+                vu["prompt"] = prompt
+                return {"structured_output": {"decision": "rien", "ordres": [], "rendez_vous": rdv}}
+            bot.faire_reveil("2 Value", ["x"], cfg, False, faux)
+        reveiller({"date": quand, "raison": "résultats de Microsoft"})
+        self.assertIn("Ton rendez-vous : aucun", vu["prompt"])
+        for rdv in ({"date": None, "raison": ""}, {"date": jour.isoformat(), "raison": "trop tôt"}):  # ni l'un ni l'autre ne l'efface
+            reveiller(rdv)
+            self.assertIn(f"Ton rendez-vous : le {quand}, résultats de Microsoft", vu["prompt"])
+        self.assertEqual(bot.lire_etat()["rendez_vous"]["2 Value"]["date"], quand)
+        self.assertEqual(json.loads(bot.REFLEXIONS.read_text().splitlines()[0])["rendez_vous"]["date"], quand)
+
+    def test_rendez_vous_garde_apres_la_correction(self):
+        """Il est fixé à la première réponse ; la correction ne parle que des ordres."""
+        quand = (date.today() + timedelta(days=24)).isoformat()
+        rep = {"decision": "ordres", "ordres": [ordre_rep()], "rendez_vous": {"date": quand, "raison": "résultats"}}
+        objection = {"ticker": "AAPL", "sujet": "fait", "gravite": "bloquante", "objection": "chiffre faux", "preuve": "x"}
+        appels = mock.Mock(side_effect=[{"structured_output": rep, "enquete": ["AAPL"]}, {"structured_output": {"objections": [objection], "non_verifie": ""}},
+                                        {"structured_output": {"decision": "rien", "ordres": [], "rendez_vous": {"date": None, "raison": ""}}}])
+        _, etat = self.rater(["x"], appels)
+        self.assertEqual(etat["rendez_vous"], {"2 Value": {"date": quand, "raison": "résultats"}})
+
     def test_plafond_lu_dans_la_configuration(self):
         def faux(prompt, types, modele, **kw):
             if kw["systeme"] == reveil.SYSTEME_CRITIQUE:
@@ -496,6 +556,34 @@ class TestRelire(unittest.TestCase):
         rep, trace, _ = reveil.relire(self.PROMPT, premiere, [], list(TYPES), {"AAPL": 190}, demander, date(2026, 10, 1))
         self.assertEqual((len(appels), rep["ordres"], trace["objections"][0]["sujet"]), (2, [], "moment"))
         self.assertIn("passé depuis 7 jours", appels[1])
+
+
+class TestProchainsReveils(unittest.TestCase):
+    def test_date_du_rendez_vous_controlee(self):
+        lire = lambda d: reveil.rendez_vous({"rendez_vous": {"date": d, "raison": "résultats"}}, date(2027, 1, 4))
+        self.assertEqual(lire("2027-01-28"), {"date": "2027-01-28", "raison": "résultats"})
+        for non in (None, "", "bientôt", "2027-01-04", "2026-12-01", "2028-01-28", "2027-02-31"):
+            self.assertIsNone(lire(non), non)
+        self.assertIsNone(reveil.rendez_vous({}, date(2027, 1, 4)))
+
+    def test_reveille_le_jour_dit_et_ne_se_perd_pas(self):
+        etat = {"rendez_vous": {"2 Value": {"date": "2027-01-30", "raison": "résultats"}}}
+        lire = lambda quand: bot.file_du_jour(etat, datetime.fromisoformat(quand), {}, ["2 Value"])
+        self.assertEqual(lire("2027-01-29T12:00:00"), {})
+        attendu = {"2 Value": ["Rendez-vous du 2027-01-30, que tu as fixé : résultats"]}
+        self.assertEqual(lire("2027-02-01T09:00:00"), attendu)  # fixé un samedi : le jour de Bourse suivant
+        self.assertEqual(etat["rendez_vous"], {})
+        self.assertEqual(lire("2027-02-02T09:00:00"), attendu)  # quota ou budget atteint : reporté
+
+    def test_l_agent_sait_quand_il_sera_reveille(self):
+        v = [{"date": d, "montant_eur": "500"} for d in ("2027-04-01", "2027-05-01", "2027-06-01")]
+        lire = lambda jour, candidats=False: reveil.prochains_reveils(v, None, 5.0, candidats, jour)
+        t = lire(date(2027, 4, 1))
+        self.assertIn("le 2027-05-03, pour placer le versement de 500 € du 2027-05-01", t)  # le 1er mai est un samedi
+        self.assertIn("bouge d'au moins 5 %", t)
+        self.assertNotIn("petite société", t)
+        self.assertIn("petite société", lire(date(2027, 4, 1), True))
+        self.assertNotIn("versement", lire(date(2027, 6, 1)))  # plus rien de prévu
 
 
 class TestReveilSynchrone(unittest.TestCase):

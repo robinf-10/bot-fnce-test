@@ -25,7 +25,10 @@ Un bot qui fait vivre des portefeuilles d'investissement **fictifs**, chacun sui
    `claude -p` est appelé pour ce seul profil. Il reçoit sa fiche, sa situation et son carnet
    (`data/carnets/`, ses notes des réveils précédents), et répond en JSON. Chaque ordre proposé est vérifié
    avant d'être ajouté (liquidité, position, titres de sa doctrine, pas de rachat d'un titre vendu depuis
-   moins de 7 jours). Quotas : 2 par profil et par jour, 12 au total.
+   moins de 7 jours). Quotas : 2 par profil et par jour, 12 au total ; 8 ordres au plus par réveil.
+   **Prochains réveils** : l'agent lit ce qui le réveillera ensuite (versement, seuil d'alerte, ordre à seuil) et peut se fixer un seul rendez-vous,
+   dans les 100 jours (`rendez_vous` dans l'état). Comme le versement, il est reporté tant que l'agent ne l'a pas eu.
+   **ETF de la Référence** : permis à chaque agent dans sa poche PEA seulement, sans enquête ni plafond, car les bots jumeaux y mettent tout leur PEA.
    **Essaie, vérifie, corrige** : si l'agent propose des ordres, un relecteur neuf, qui ne voit que les ordres et le
    dossier (pas les raisons), cherche à les démolir. L'agent répond une seule fois : il garde, réduit ou annule, sans
    pouvoir ajouter un titre ni un montant. Tout est gardé dans la colonne `relecture` de `data/reveils.csv`.
@@ -70,7 +73,8 @@ mixte, la même pour les trois. L'agent la trie avec l'outil `filtre` ; ses cour
 **Mixte** (`mixte.py`, à partir de `mixte_depuis`) : « <profil> (mixte) » part d'une copie du compte du jumeau et joue la même
 stratégie, mais un agent examine chaque ordre avant son départ. Il confirme, réduit, reporte ou bloque ; un frein doit
 citer un fait daté et sa source. L'argent d'un achat freiné reste réservé à ce titre, que l'algo repropose à la fin du
-frein. Sans avis au bout de 3 heures, l'ordre passe tel quel. Les stops ne sont pas freinables.
+frein. Un ordre réduit sous `min_ordre_eur` est retenu en entier, et l'agent en est prévenu. Sans avis au bout de 3 heures,
+l'ordre passe tel quel. Les stops ne sont pas freinables.
 Chaque avis est gardé dans `data/mixte.csv` pour être noté.
 
 ## Ce que ce repo ne contient pas

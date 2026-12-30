@@ -787,7 +787,7 @@ DEMARRAGE = reveil.DEMARRAGE
 
 def file_du_jour(etat: dict, maintenant: datetime, cfg: dict, agents: list[str],
                  versements: list[dict] = ()) -> dict[str, list[str]]:
-    """La file des réveils : vidée chaque jour, sauf le départ et le versement du mois, reportés jusqu'à ce que l'agent les ait eus."""
+    """La file des réveils : vidée chaque jour, sauf ce que `reveil.a_reporter` garde jusqu'à ce que l'agent l'ait eu."""
     jour = maintenant.date().isoformat()
     if etat.get("file_jour") != jour:
         reportes = {}
@@ -811,6 +811,10 @@ def file_du_jour(etat: dict, maintenant: datetime, cfg: dict, agents: list[str],
             file.setdefault(profil, []).append(f"{reveil.VERSEMENT} du {dernier} : place cet argent selon ta doctrine, "
                                                "ou garde-le si elle le justifie.")
         etat["versement_annonce"] = dernier
+    for profil, r in list(etat.get("rendez_vous", {}).items()):
+        if r["date"] <= jour:
+            file.setdefault(profil, []).append(f"{reveil.RENDEZ_VOUS} du {r['date']}, que tu as fixé : {r['raison']}")
+            del etat["rendez_vous"][profil]
     return file
 
 
@@ -972,8 +976,11 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
         for f in ACTUS.glob("*.md") if ACTUS.exists() else []:
             textes[f"actus/{f.stem}"] = f.read_text(encoding="utf-8")
         textes["part_pea"] = compta.part_pea(cfg["part_pea_pct"], profil)
+        textes["reveils"] = reveil.prochains_reveils(lire_csv(VERSEMENTS), lire_etat().get("rendez_vous", {}).get(profil), cfg["seuil_alerte_pct"],
+                                                     profil == cfg["profil_candidats"], jour)
+        textes["monde"] = monde = cfg["ticker_reference"]
 
-        plafond = {"plafond_pct": cfg["plafond_ligne_pct"].get(profil), "hors_plafond": etf_connus(), "min_cto": cfg["min_ordre_eur"]}
+        plafond = {"plafond_pct": cfg["plafond_ligne_pct"].get(profil), "hors_plafond": etf_connus() | {monde}, "min_cto": cfg["min_ordre_eur"], "monde": monde}
         large = liste_large(jour, agent=True).get(profil, [])
         textes["agent_seul"] = profil not in liste_large(jour)
         # les grandes sociétés qui entrent en Bourse ne vont pas dans la doctrine des petites sociétés
@@ -984,10 +991,10 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                                             maintenant, univers, large, plafond["min_cto"])
 
         # une liste de 500 titres ne se lit pas : l'agent voit les siens et ses ETF, et cherche les autres avec `filtre`
-        prompt, autorises = dossier([t for t in univers_du_profil(profil, cfg) if t not in set(large)])
+        prompt, autorises = dossier([monde, *(t for t in univers_du_profil(profil, cfg) if t not in set(large))])
         ligne = {"date_heure": maintenant.isoformat(timespec="seconds"), "profil": profil,
                  "evenements": " | ".join(evenements)[:500], "ordres_acceptes": 0, "ordres_refuses": "", "mode": mode}
-        reponse, limite = None, False
+        reponse, limite, rdv = None, False, None
         en_plus: list[str] = []
         enquete: set[str] = set()  # titres dont l'agent (pas le relecteur) a ouvert le dossier
         etapes: list[dict] = []  # qui a travaillé, quand, et la fiche de chaque enquêteur : pour le journal, rien ne s'en sert pour décider
@@ -1021,6 +1028,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
             if mode == "arret":
                 raise RuntimeError("réveils en arrêt (mode ou budget du jour)")
             reponse = demander(prompt)
+            rdv = reveil.rendez_vous(reponse, jour)
             if reponse.get("decision") == "ordres" and reponse.get("ordres"):
                 if textes["introductions"]:  # trouvée par l'agent lui-même, dossier ouvert : elle rejoint les titres permis de ce réveil
                     neufs = {str(o.get("ticker", "")).strip() for o in reponse["ordres"]} & enquete - set(autorises)
@@ -1031,9 +1039,10 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                 proposes = sorted({str(o.get("ticker", "")).strip() for o in reponse["ordres"]} & set(autorises))
                 reponse, trace, en_plus = reveil.relire(dossier(proposes)[0], reponse, refus, list(TYPES), cours, demander, jour)
                 ligne["relecture"] = json.dumps(trace, ensure_ascii=False)
+                rdv = reveil.rendez_vous(reponse, jour) or rdv
         except Exception as e:
             if limite := reveil.limite_atteinte(e):
-                reponse = None
+                reponse = rdv = None  # tout le réveil est à refaire
             ligne.update(decision="erreur", explication=("remis en file : " if limite else "") + str(e)[:300])
             print(f"[reveil] {profil} : {ligne['explication']}", file=sys.stderr)
 
@@ -1061,19 +1070,23 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                              previsions=json.dumps(reveil.previsions(reponse, acceptes), ensure_ascii=False))
             if limite:
                 reporter_reveil(profil, evenements, maintenant)
+            if rdv:
+                etat = lire_etat()
+                etat.setdefault("rendez_vous", {})[profil] = rdv
+                ecrire_etat(etat)
             ligne["duree_s"] = round(time.time() - debut)
             ajouter_csv(REVEILS, CHAMPS_REVEILS, [ligne])
             if reponse:
                 with REFLEXIONS.open("a", encoding="utf-8") as f:
                     f.write(json.dumps({
                         **{k: ligne.get(k, "") for k in ("date_heure", "profil", "decision", "explication", "modele", "effort")},
-                        "evenements": evenements, "enquete": sorted(enquete), "reflexion": reponse.get("reflexion", {}),
+                        "evenements": evenements, "enquete": sorted(enquete), "reflexion": reponse.get("reflexion", {}), "rendez_vous": rdv,
                         "ordres": [{k: o[k] for k in ("id", "type", "ticker", "raison")} for o in acceptes],
                         "refus": en_plus + refus, "relecture": json.loads(ligne.get("relecture") or "null"),
                         "previsions": json.loads(ligne["previsions"]), "etapes": etapes}, ensure_ascii=False) + "\n")
             print(f"[reveil] {profil} : {ligne['decision']}, {len(acceptes)} ordre(s), {ligne.get('cout_usd', '')} $")
             if sync:
-                git_push([ORDRES, REVEILS, REFLEXIONS, CARNETS, *([ETAT] if limite else [])], f"réveil {profil} : {ligne['decision']}, {len(acceptes)} ordre(s)")
+                git_push([ORDRES, REVEILS, REFLEXIONS, CARNETS, *([ETAT] if limite or rdv else [])], f"réveil {profil} : {ligne['decision']}, {len(acceptes)} ordre(s)")
         return ligne
 
 
@@ -1102,7 +1115,7 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
                 resume = next((r for r in lire_csv(COMPTES) if r["profil"] == profil), {})
                 commence = datetime.now().astimezone()
                 sortie = appeler_et_compter(
-                    ligne, appeler, mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant), [],
+                    ligne, appeler, mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant, cfg["min_ordre_eur"]), [],
                     modele, systeme=mixte.SYSTEME_EQUIPE if equipe else mixte.SYSTEME, schema_reponse=mixte.SCHEMA, outils=RACINE,
                     effort=effort, budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900, **({"equipe": True} if equipe else {}))
                 etapes = [{"quoi": "avis", "debut": commence.isoformat(timespec="seconds"),
@@ -1254,7 +1267,7 @@ def depart_officiel(etat: dict, cfg: dict, jour: date) -> list[Path]:
         lignes = f.read_text(encoding="utf-8").splitlines(keepends=True)
         f.write_text("".join(lignes[:1]) if f.suffix == ".csv" else "", encoding="utf-8")  # l'en-tête reste
     ecrire_csv(VERSEMENTS, list(versements[0]), [{**v, "date": max(v["date"], depart)} for v in versements])
-    for cle in ("strategies_faites", "file_reveils", "mixte_en_attente", "demarrage_fait"):
+    for cle in ("strategies_faites", "file_reveils", "mixte_en_attente", "demarrage_fait", "rendez_vous"):
         etat.pop(cle, None)
     etat.update(depart_officiel=depart, versement_annonce=depart)  # le réveil de départ annonce déjà l'argent
     ecrire_etat(etat)
