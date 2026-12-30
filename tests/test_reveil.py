@@ -209,13 +209,19 @@ class TestModesEtRachat(unittest.TestCase):
         self.assertIn("vendu il y a moins", refus[0])
         self.assertEqual(reveil.ventes_recentes(ex, "2 Value", date(2027, 1, 5)), set())
 
-    def test_petit_achat_refuse_en_compte_titres_seulement(self):
+    def test_petit_achat_permis_si_l_agent_le_veut(self):
+        """100 € est une préférence écrite dans la consigne ; seul un achat de moins de 10 € en compte-titres est refusé."""
         args = ("2 Value", dict(compte(), pea={"liquidite": 100.0, "positions": {}}), [], {"AAPL": 190, "MC.PA": 500}, ["AAPL", "MC.PA"], TYPES,
                 date(2026, 12, 21), MAINTENANT)
         rep = lambda **k: {"decision": "ordres", "ordres": [ordre_rep(**k)]}
-        self.assertIn("moins de 100 €", reveil.valider(rep(montant_eur=99), *args, min_cto=100)[1][0])
-        self.assertEqual(reveil.valider(rep(montant_eur=100), *args, min_cto=100)[1], [])
-        self.assertEqual(reveil.valider(rep(ticker="MC.PA", enveloppe="PEA", montant_eur=50), *args, min_cto=100)[1], [])
+        self.assertEqual(reveil.valider(rep(montant_eur=40), *args)[1], [])
+        self.assertIn("moins de 10 €", reveil.valider(rep(montant_eur=9), *args)[1][0])
+        self.assertEqual(reveil.valider(rep(ticker="MC.PA", enveloppe="PEA", montant_eur=9), *args)[1], [])
+        note = {"profil": "2 Value", "date": "2026-12-01", "operation": "Achat", "ticker": "AAPL"}
+        consigne = reveil.construire_prompt("2 Value", [], {**args[1], "impots": 0}, {}, [], {}, [note], {}, MAINTENANT)[0]
+        self.assertIn("un achat est noté avant ses frais", consigne)
+        self.assertIn("vise 100 € ou plus par achat ; moins est permis, dès 10 €", consigne)
+        self.assertIn("4 % pour un aller-retour de 50 €", consigne)
 
     def test_achat_sans_enquete_refuse(self):
         rep = {"decision": "ordres", "ordres": [ordre_rep()]}

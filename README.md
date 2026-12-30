@@ -73,7 +73,7 @@ mixte, la même pour les trois. L'agent la trie avec l'outil `filtre` ; ses cour
 **Mixte** (`mixte.py`, à partir de `mixte_depuis`) : « <profil> (mixte) » part d'une copie du compte du jumeau et joue la même
 stratégie, mais un agent examine chaque ordre avant son départ. Il confirme, réduit, reporte ou bloque ; un frein doit
 citer un fait daté et sa source. L'argent d'un achat freiné reste réservé à ce titre, que l'algo repropose à la fin du
-frein. Un ordre réduit sous `min_ordre_eur` est retenu en entier, et l'agent en est prévenu. Sans avis au bout de 3 heures,
+frein. Un ordre réduit paie toujours 1 € de frais : l'agent en est prévenu, et sous 10 € l'ordre est retenu en entier. Sans avis au bout de 3 heures,
 l'ordre passe tel quel. Les stops ne sont pas freinables.
 Chaque avis est gardé dans `data/mixte.csv` pour être noté.
 

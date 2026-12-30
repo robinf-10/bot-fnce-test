@@ -77,6 +77,7 @@ class Tarif(NamedTuple):
 # https://cdn.revolut.com/terms_and_conditions/pdf/personal_fees_exchanging_cryptocurrencies_2636198c_1.0.7_1792410083_en.pdf
 # shortcut: les centimes des autorités américaines (0,01 à 0,02 $ par vente) et l'écart de prix de Revolut ne sont pas comptés.
 TARIF = Tarif(1.0, 0.5, change_pct=1.0, crypto_pct=1.49)
+MIN_ORDRE = 10  # €, le plus petit ordre d'un agent en compte-titres : au-dessus, c'est à lui de juger si l'ordre vaut son 1 € de frais
 CHANGE_LIBRE_EUR = 1000.0
 CRYPTO_MIN = ((5, 0.99), (25, 1.49), (100, 1.99), (150, 2.49), (float("inf"), 2.99))  # (jusqu'à ce montant, minimum)
 

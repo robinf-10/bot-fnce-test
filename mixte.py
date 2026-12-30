@@ -13,6 +13,8 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from textwrap import shorten
 
+import fiscalite
+
 SUFFIXE = " (mixte)"
 JUMEAU = " (jumeau)"
 AVIS = ("confirme", "reduit", "reporte", "bloque")
@@ -95,7 +97,7 @@ def en_attente(ordres: list[dict], depuis: dict[str, str], maintenant: datetime)
 
 
 def construire_prompt(profil: str, proposes: list[dict], compte: dict, resume: dict, cours: dict[str, float],
-                      textes: dict[str, str], maintenant: datetime, min_ordre: float) -> str:
+                      textes: dict[str, str], maintenant: datetime) -> str:
     l = [textes.get("fiche", ""), "", f"## Compte au {maintenant:%Y-%m-%d %H:%M}", "",
          f"- Valeur totale : {resume.get('total_eur', '?')} € ; liquidité : {compte['liquidite']:.2f} €"]
     l += [f"- {t} : {p['quantite'] * cours.get(t, 0):.2f} €" for t, p in sorted(compte["positions"].items())]
@@ -111,7 +113,8 @@ def construire_prompt(profil: str, proposes: list[dict], compte: dict, resume: d
         "savoir. S'il n'y a rien de tel : confirme, motif aucun.",
         f"Freiner : reduit (part_gardee_pct entre 1 et 99), reporte (l'algorithme pourra reproposer dans {JOURS_REPORT} jours) ou "
         f"bloque ({JOURS_BLOCAGE} jours).",
-        f"Un ordre réduit à moins de {min_ordre:.0f} € est trop petit pour partir : il est retenu en entier, {JOURS_BLOCAGE} jours.",
+        f"Un ordre réduit coûte toujours {fiscalite.TARIF.fixe_eur:g} €, comme l'ordre entier : garde 100 € ou plus si tu peux, et moins seulement si le "
+        f"reste vaut ses frais ; sous {fiscalite.MIN_ORDRE} €, il est retenu en entier, {JOURS_BLOCAGE} jours.",
         f"Un frein n'est accepté qu'avec un motif de la liste, un fait précis, sa date (date_fait, AAAA-MM-JJ, à moins de {FRAICHEUR} "
         "jours d'aujourd'hui, dans le passé ou à venir) et sa source (lien, ou nom du dossier). Sinon l'ordre passe tel quel.",
         "Chaque frein sera comparé, 30 jours plus tard, à ce que l'ordre aurait donné, puis à des freins tirés au hasard.",
@@ -138,8 +141,8 @@ def _refus(a: dict, jour: date) -> str | None:
     return None
 
 
-def appliquer(reponse: dict | None, profil: str, ordres: list[dict], cours: dict[str, float], maintenant: datetime,
-              min_ordre: float = 0) -> tuple[list[dict], list[dict]]:
+def appliquer(reponse: dict | None, profil: str, ordres: list[dict], cours: dict[str, float],
+              maintenant: datetime) -> tuple[list[dict], list[dict]]:
     """(lignes de data/mixte.csv, lignes « freine » à ajouter aux ordres). Les ordres proposés du profil sont mis à jour en place."""
     jour, journal, freines = maintenant.date(), [], []
     avis = {a.get("ordre_id"): a for a in (reponse or {}).get("avis", [])}
@@ -151,7 +154,7 @@ def appliquer(reponse: dict | None, profil: str, ordres: list[dict], cours: dict
                 choix, note = "confirme", f"frein refusé ({motif}) : {note}"
             else:
                 part = float(a["part_gardee_pct"]) if choix == "reduit" else 0.0
-                if total * part / 100 < min_ordre:
+                if total * part / 100 < fiscalite.MIN_ORDRE:
                     part = 0.0  # trop petit pour être passé : tout est retenu
         jusqu_au = ""
         if part < 100:

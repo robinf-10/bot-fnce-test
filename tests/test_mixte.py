@@ -33,7 +33,7 @@ def avis(ident="a1", choix="bloque", **kw):
 class TestAvis(unittest.TestCase):
     def appliquer(self, *a, ordres=None):
         ordres = ordres or [propose()]
-        j, f = mixte.appliquer({"avis": list(a)}, M, ordres, COURS, MAINTENANT, 10)
+        j, f = mixte.appliquer({"avis": list(a)}, M, ordres, COURS, MAINTENANT)
         return ordres, j, f
 
     def test_confirme(self):
@@ -51,9 +51,10 @@ class TestAvis(unittest.TestCase):
         o, j, f = self.appliquer(avis(choix="reduit", part_gardee_pct=5))
         self.assertEqual((o[0]["statut"], f[0]["montant_eur"], j[0]["part_gardee_pct"]), ("bloque", 100, 0))
 
-    def test_l_agent_sait_qu_un_reste_trop_petit_est_retenu(self):
-        t = mixte.construire_prompt(M, [propose()], {"liquidite": 0, "positions": {}}, {}, COURS, {}, MAINTENANT, 100)
-        self.assertIn("Un ordre réduit à moins de 100 € est trop petit pour partir : il est retenu en entier, 30 jours.", t)
+    def test_l_agent_sait_ce_que_coute_un_ordre_reduit(self):
+        t = mixte.construire_prompt(M, [propose()], {"liquidite": 0, "positions": {}}, {}, COURS, {}, MAINTENANT)
+        self.assertIn("Un ordre réduit coûte toujours 1 €", t)
+        self.assertIn("sous 10 €, il est retenu en entier, 30 jours", t)
 
     def test_vente_en_quantite(self):
         o, j, f = self.appliquer(avis(choix="reporte"), ordres=[propose(type="VENTE_MARCHE", montant_eur="", quantite=3)])
@@ -257,7 +258,7 @@ class TestArgentReserve(unittest.TestCase):
 
     def test_l_argent_attend_puis_l_ordre_revient(self):
         ordres = [propose("d1", "D", montant_eur=225)]
-        ordres += mixte.appliquer({"avis": [avis("d1")]}, M, ordres, {"D": 100.0}, MAINTENANT, 10)[1]
+        ordres += mixte.appliquer({"avis": [avis("d1")]}, M, ordres, {"D": 100.0}, MAINTENANT)[1]
         for jour in (date(2027, 1, 5), date(2027, 2, 3)):  # frein en cours : rien ne part, ni vers D ni vers les autres
             self.assertEqual(mixte.proposer(self.matin(jour, ordres), ordres, jour), [])
         jour = date(2027, 2, 4)

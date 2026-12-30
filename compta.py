@@ -275,9 +275,9 @@ def noter(executions: list[dict], historique: list[dict], reference: str,
     """Note de chaque décision : écart (en points) avec la Référence sur 1, 7, 30, 90, 180 et 365 jours.
 
     Positive = mieux que d'acheter la Référence. Une vente est bonne si le titre baisse ensuite, moins ce
-    qu'elle a coûté (frais et impôt payé, en points du montant) : garder ne coûte rien. Un achat paie les
-    mêmes frais que l'achat de la Référence : seule la taxe sur les actions françaises est retirée. Les dividendes
-    détachés entre-temps comptent, puisque la Référence réinvestit les siens.
+    qu'elle a coûté (frais et impôt payé, en points du montant) : garder ne coûte rien. Un achat est noté
+    avant ses frais (1 €, soit 1 point pour 100 €, 2 pour 50 €), qui se lisent dans la valeur du compte : seule la taxe sur
+    les actions françaises est retirée. Les dividendes détachés entre-temps comptent, puisque la Référence réinvestit les siens.
     shortcut: la Référence est prise à sa clôture du jour de l'ordre, pas à l'heure exacte ;
     passer à des cours horaires si les ordres intrajournaliers deviennent nombreux.
     """

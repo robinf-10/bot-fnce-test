@@ -295,7 +295,7 @@ def rendez_vous(reponse: dict, jour: date) -> dict | None:
 
 def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: dict, ordres: list[dict],
                       cours: dict[str, float], notes: list[dict], textes: dict[str, str],
-                      maintenant: datetime, univers: list[str] = (), large: list[str] = (), min_cto: float = 0) -> tuple[str, list[str]]:
+                      maintenant: datetime, univers: list[str] = (), large: list[str] = ()) -> tuple[str, list[str]]:
     """(prompt, tickers autorisés). `textes` : fiche, regles, et actus/<ticker>.
     `large` : autres titres achetables, trop nombreux pour être montrés (l'agent les trie avec l'outil `filtre`).
     `univers` : les titres de la doctrine (écurie du profil), achetables même sans cours dans le message."""
@@ -332,7 +332,7 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
     mes_notes = [n for n in notes if n["profil"] == profil][-5:]
     if mes_notes:
         l += ["", "Notes de tes derniers coups (points d'écart avec la Référence ; 7 j / 30 j / 90 j / 365 j ; "
-                  "les horizons longs comptent le plus) :"]
+                  "les horizons longs comptent le plus ; un achat est noté avant ses frais : retire 1 point pour un ordre de 100 €, 2 pour 50 €) :"]
         l += [f"- {n['date']} {n['operation']} {n['ticker']} : " + " / ".join(
             str(n.get(f"note_{h}j") or "—") for h in (7, 30, 90, 365)) for n in mes_notes]
     l += ["", "## Ce qui t'a réveillé", ""] + [f"- {e}" for e in evenements]
@@ -362,16 +362,16 @@ def construire_prompt(profil: str, evenements: list[str], compte: dict, resume: 
           "STOP_LOSS (cours ≤ seuil), ACHAT_MARCHE / VENTE_MARCHE (seuil null). "
           "Un ordre passe seulement quand la Bourse du titre est ouverte (Europe 9h-17h30, États-Unis 15h30-22h, "
           "heure de Paris) ; sinon il attend l'ouverture, au cours de ce moment-là.",
-          "Achat : montant_eur (frais en plus), la somme ne doit pas dépasser la liquidité libre ; "
-          f"en compte-titres, au moins {min_cto:g} € par achat. "
+          "Achat : montant_eur (frais en plus), la somme ne doit pas dépasser la liquidité libre. "
+          f"En compte-titres, vise 100 € ou plus par achat ; moins est permis, dès {fiscalite.MIN_ORDRE} €, si le gain attendu vaut quand même les frais. "
           "Vente : quantite, au plus ce que tu détiens. expire_le : AAAA-MM-JJ dans les 30 jours (null = 14 jours).",
           *([f"Taxe française : {fiscalite.TAXE_ACHAT_PCT:g} % de plus à l'achat (jamais à la vente) pour "
              f"{', '.join(t for t in tickers if t in fiscalite.TAXES) or 'aucun de ces tickers'} ; compte-la dans la liquidité. "
              "Les dividendes arrivent dans la poche du titre, moins 31,4 % d'impôt en compte-titres, sans impôt en PEA."]
             if jour.isoformat() >= fiscalite.COUTS_REELS_DEPUIS else []),
           f"Pas de rachat d'un titre que tu as vendu depuis moins de {JOURS_SANS_RACHAT} jours.",
-          f"Coûts : chaque ordre, achat ou vente, coûte {fiscalite.TARIF.fixe_eur:g} € en compte-titres (2 % pour un aller-retour de 100 €, "
-          f"0,4 % pour 500 €) ; en PEA, pareil mais au plus {fiscalite.TARIF.pea_max_pct:g} % de l'ordre. "
+          f"Coûts : chaque ordre, achat ou vente, coûte {fiscalite.TARIF.fixe_eur:g} € en compte-titres (4 % pour un aller-retour de 50 €, "
+          f"2 % pour 100 €, 0,4 % pour 500 €) ; en PEA, pareil mais au plus {fiscalite.TARIF.pea_max_pct:g} % de l'ordre. "
           f"Une cryptomonnaie coûte {f'{fiscalite.TARIF.crypto_pct:g}'.replace('.', ',')} % (au moins 1,99 à 2,99 € sous 200 €). Change : {fiscalite.TARIF.change_pct:g} % sur ce qui dépasse "
           f"{fiscalite.CHANGE_LIBRE_EUR:g} € changés dans le mois, crypto comprise ; les dollars d'une vente à New York restent en dollars "
           "et paient sans change l'achat suivant à New York, pas un achat en Europe. La limite porte sur le total du mois, pas sur chaque ordre : "
@@ -431,11 +431,10 @@ def previsions(reponse: dict, acceptes: list[dict]) -> dict:
 def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours: dict[str, float],
             autorises: list[str], types: set[str], jour: date, maintenant: datetime,
             vendus_recemment: set[str] = frozenset(), enquete: set[str] | None = None,
-            plafond_pct: float | None = None, hors_plafond: set[str] = frozenset(), min_cto: float = 0,
+            plafond_pct: float | None = None, hors_plafond: set[str] = frozenset(),
             monde: str = "") -> tuple[list[dict], list[str]]:
     """(ordres acceptés au format data/ordres.csv, motifs de refus). `enquete` : titres dont le dossier a été ouvert.
     `plafond_pct` : part du compte (CTO + PEA) qu'un achat ne peut pas faire dépasser à une ligne, sauf `hors_plafond` (ETF).
-    `min_cto` : le plus petit achat permis en compte-titres, où chaque ordre coûte 1 €.
     `monde` : l'ETF monde, permis au PEA seulement, sans dossier à ouvrir : rien à enquêter, l'algo l'y achète aussi."""
     acceptes, refus = [], []
     libres = {env: compta.poche(compte, env)["liquidite"] - achats_reserves(profil, ordres, cours, env, jour)
@@ -474,8 +473,8 @@ def valider(reponse: dict, profil: str, compte: dict, ordres: list[dict], cours:
             cout += compta.changer(compte, "Achat", t, _montant(o, cours), 0.0, env, str(jour or date.today())[:7], fiscalite.TARIF)[1]
             if cout <= 0:
                 motif = "montant manquant"
-            elif env == "CTO" and _montant(o, cours) < min_cto:
-                motif = f"achat de moins de {min_cto:g} € en compte-titres"
+            elif env == "CTO" and _montant(o, cours) < fiscalite.MIN_ORDRE:
+                motif = f"achat de moins de {fiscalite.MIN_ORDRE} € en compte-titres"
             elif cout > libres[env] + 0.01:
                 motif = f"liquidité libre {env} insuffisante ({cout:.2f} € > {libres[env]:.2f} €)"
             elif plafond_pct and t not in hors_plafond:

@@ -116,7 +116,7 @@ CONFIG_DEFAUT = {
     "ticker_reference": "DCAM.PA",
     "heure_bilan": "22:30",
     "heure_strategies": "09:30",
-    "min_ordre_eur": 10,  # en compte-titres, où un ordre coûte 1 € ; en PEA les frais sont en %, MIN_PEA suffit
+    "min_ordre_eur": 10,  # algos, en compte-titres, où un ordre coûte 1 € ; en PEA les frais sont en %, MIN_PEA suffit ; agents : fiscalite.MIN_ORDRE
     "arret_general": False,  # true : plus aucun ordre (algos, agents, mixtes) ni réveil, dès le passage suivant
     "plafond_ligne_pct": {},  # {profil: % du compte au plus sur une action}, contrôlé à chaque achat d'un agent ; ETF exceptés
     "reveils_actifs": True,
@@ -980,7 +980,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
                                                      profil == cfg["profil_candidats"], jour)
         textes["monde"] = monde = cfg["ticker_reference"]
 
-        plafond = {"plafond_pct": cfg["plafond_ligne_pct"].get(profil), "hors_plafond": etf_connus() | {monde}, "min_cto": cfg["min_ordre_eur"], "monde": monde}
+        plafond = {"plafond_pct": cfg["plafond_ligne_pct"].get(profil), "hors_plafond": etf_connus() | {monde}, "monde": monde}
         large = liste_large(jour, agent=True).get(profil, [])
         textes["agent_seul"] = profil not in liste_large(jour)
         # les grandes sociétés qui entrent en Bourse ne vont pas dans la doctrine des petites sociétés
@@ -988,7 +988,7 @@ def faire_reveil(profil: str, evenements: list[str], cfg: dict, sync: bool,
 
         def dossier(univers: list[str]) -> tuple[str, list[str]]:
             return reveil.construire_prompt(profil, evenements, compte, resume, ordres, cours, lire_csv(NOTES), textes,
-                                            maintenant, univers, large, plafond["min_cto"])
+                                            maintenant, univers, large)
 
         # une liste de 500 titres ne se lit pas : l'agent voit les siens et ses ETF, et cherche les autres avec `filtre`
         prompt, autorises = dossier([monde, *(t for t in univers_du_profil(profil, cfg) if t not in set(large))])
@@ -1115,7 +1115,7 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
                 resume = next((r for r in lire_csv(COMPTES) if r["profil"] == profil), {})
                 commence = datetime.now().astimezone()
                 sortie = appeler_et_compter(
-                    ligne, appeler, mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant, cfg["min_ordre_eur"]), [],
+                    ligne, appeler, mixte.construire_prompt(profil, proposes, compte, resume, cours, textes, maintenant), [],
                     modele, systeme=mixte.SYSTEME_EQUIPE if equipe else mixte.SYSTEME, schema_reponse=mixte.SCHEMA, outils=RACINE,
                     effort=effort, budget_usd=cfg["reveils_budget_reveil_usd"], delai_s=900, **({"equipe": True} if equipe else {}))
                 etapes = [{"quoi": "avis", "debut": commence.isoformat(timespec="seconds"),
@@ -1130,7 +1130,7 @@ def faire_reveil_mixte(profil: str, cfg: dict, sync: bool, appeler=reveil.appele
             if sync:
                 git_pull()
             ordres = lire_csv(ORDRES)
-            avis, freines = mixte.appliquer(reponse, profil, ordres, cours, maintenant, cfg["min_ordre_eur"])
+            avis, freines = mixte.appliquer(reponse, profil, ordres, cours, maintenant)
             ecrire_csv(ORDRES, CHAMPS_ORDRES, ordres + freines)
             ajouter_csv(MIXTE, mixte.CHAMPS, avis)
             if limite:  # les ordres passent, donc rien à remettre en file : seulement la pause et le quota rendu
